@@ -350,6 +350,19 @@ bool test_wasapi_list_devices() {
 
 bool test_windows_volume_monitor() {
     std::cout << "[test] WindowsVolumeMonitor live smoke test...\n";
+    bool has_render_endpoint = false;
+    for (const auto& d : echoa::WasapiCapture::list_devices()) {
+        if (!d.is_capture) {
+            has_render_endpoint = true;
+            break;
+        }
+    }
+    if (!has_render_endpoint) {
+        std::cout << "  [skip] No active WASAPI render endpoints present on host (headless CI VM).\n";
+        EXPECT(echoa::WasapiCapture::query_device_sample_rate(L"") == 0);
+        return true;
+    }
+
     echoa::WindowsVolumeMonitor monitor;
     std::string err;
     if (!monitor.start(L"CABLE Output", err)) {
