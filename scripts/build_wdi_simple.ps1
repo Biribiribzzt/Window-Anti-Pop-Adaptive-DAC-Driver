@@ -92,15 +92,28 @@ $libwdiDir = Join-Path $wdiRoot "libwdi"
 $exDir = Join-Path $wdiRoot "examples"
 $usbkEsc = $usbkBase.Replace('\', '/')
 
+# Detect actual WdfCoInstaller version in libusbK bin\sys\amd64
+$wdfDll = Get-ChildItem (Join-Path $usbkBase "sys\amd64") -Filter "WdfCoInstaller*.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+$wdfVer = 1009
+if ($wdfDll -and ($wdfDll.Name -match 'WdfCoInstaller0*(\d+)\.dll')) {
+    $wdfVer = [int]$Matches[1]
+}
+Write-Host "[wdi] Detected $($wdfDll.Name) -> WDF_VER=$wdfVer"
+
+# Patch upstream embedder_files.h typo in !defined(WDK_DIR) branch (missing leading '0' before STR(WDF_VER))
+$embedFilesPath = Join-Path $libwdiDir "embedder_files.h"
+$embedFilesContent = Get-Content -Raw -Path $embedFilesPath
+$embedFilesContent = $embedFilesContent.Replace('WdfCoInstaller" STR(WDF_VER) ".dll', 'WdfCoInstaller0" STR(WDF_VER) ".dll')
+Set-Content -Path $embedFilesPath -Value $embedFilesContent -Encoding ASCII
+
 # Create config.h matching configure.ac for 64-bit libusbK-only embedding
 $configH = @"
 #pragma once
 #define _GNU_SOURCE 1
 #define OPT_M64 1
-#define WDF_VER 1011
+#define WDF_VER $wdfVer
 #define X64_DIR "amd64"
 #define LIBUSBK_DIR "$usbkEsc"
-#define INSTALLER_PATH_64 "."
 #define ENABLE_LOGGING 1
 "@
 Set-Content -Path (Join-Path $wdiRoot "config.h") -Value $configH -Encoding ASCII
@@ -133,7 +146,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "windres wdi-simple.rc failed" }
 
     $objs = @("logging.o", "tokenizer.o", "vid_data.o", "pki.o", "libwdi_dlg.o", "libwdi.o", "libwdi_rc.o", "wdi_simple_rc.o")
-    & $cc -O2 -m64 -I.. -I$libwdiDir (Join-Path $exDir "wdi-simple.c") @objs -o $OutExe -static -lsetupapi -lole32 -lcrypt32 -lntdll
+    & $cc -O2 -m64 -I.. -I. (Join-Path $exDir "wdi-simple.c") @objs -o $OutExe -static -lsetupapi -lole32 -lcrypt32 -lntdll
     if ($LASTEXITCODE -ne 0) { throw "Failed to link wdi-simple.exe" }
 
     Write-Host "[wdi] Built $OutExe successfully!"

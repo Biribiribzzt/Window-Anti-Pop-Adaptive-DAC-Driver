@@ -16,10 +16,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate MinGW-w64 toolchain
-        id: mingw
+      - name: Determine Version & Locate MinGW-w64
+        id: meta
         shell: pwsh
         run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $ver = "${{ github.ref_name }}".TrimStart('v')
+          } else {
+            $ver = "1.1.0"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
           $gxx = (Get-Command g++ -ErrorAction SilentlyContinue).Source
           if (-not $gxx -and (Test-Path "C:\msys64\mingw64\bin\g++.exe")) {
             "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
@@ -29,22 +36,30 @@ jobs:
             throw "MinGW-w64 g++ not found on runner."
           }
           "compiler=$gxx" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Using compiler: $gxx"
+          Write-Host "Version=$ver | Compiler=$gxx"
 
-      - name: Build bundled WHQL libusbK helper (wdi-simple.exe)
+      - name: Install WiX Toolset v5 & Extensions
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_wdi_simple.ps1 -Compiler gcc
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
 
       - name: Build & Run All Tests
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test -Compiler "${{ steps.mingw.outputs.compiler }}"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Clean -Test -Compiler "${{ steps.meta.outputs.compiler }}"
 
-      - name: Package Portable ZIP and Windows Setup Installer
+      - name: Build Bundled WHQL libusbK Helper (wdi-simple.exe)
         shell: pwsh
         run: |
-          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -SkipBuild -SkipTests
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_wdi_simple.ps1 -Compiler gcc
+          .\build\wdi-simple.exe --help
+
+      - name: Package Setup EXE, MSI, and Portable ZIP
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -SkipBuild -SkipTests -Version "${{ steps.meta.outputs.version }}" -RequireAllInstallers
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4

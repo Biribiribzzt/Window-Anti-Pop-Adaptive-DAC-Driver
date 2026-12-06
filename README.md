@@ -28,8 +28,9 @@ Windows Apps ─► VB-Audio Virtual Cable / Hi-Fi Cable ("CABLE Input" -> "CABL
 ## 3-Step Quickstart (Windows Installer / Portable Release)
 
 ### 1. Install or Extract
-- **Recommended:** Download `AntiPopDac-Setup-win64.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `%LOCALAPPDATA%\Programs\AntiPopDac` with Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
-- **Or Portable ZIP / From Source:** Extract `AntiPopDac-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
+- **Windows Setup EXE (Recommended for most users):** Download `AntiPopDac-v1.1.0-win64-Setup.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `C:\Program Files\Window Anti-Pop Adaptive DAC` with bundled `wdi-simple.exe`, Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
+- **Windows Installer MSI:** Download `AntiPopDac-v1.1.0-win64.msi` for native Windows Installer / silent enterprise deployment (`msiexec /i AntiPopDac-v1.1.0-win64.msi /passive`).
+- **Portable ZIP / From Source:** Extract `AntiPopDac-v1.1.0-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
 
 ### 2. Configure Your DAC & Virtual Cable in the Configurator
 Launch **Anti-Pop DAC Configurator** (`antipop_dac_configurator.exe`):
@@ -90,7 +91,7 @@ You can revert any DAC back to Microsoft's built-in USB Audio 2.0 driver at any 
 ### Requirements
 - **MinGW-w64 (`g++` 13+ with C++20 & `windres`)** or **CMake 3.20+**
 - Optional (for automated one-click binding without Zadig fallback): run `.\scripts\build_wdi_simple.ps1` (uses official `pbatard/libwdi` + WHQL `mcuee/libusbk`)
-- Optional (for `.exe` installer generation): **Inno Setup 6** (`ISCC.exe`)
+- Optional (for `.exe` / `.msi` installer generation): **Inno Setup 6** (`ISCC.exe`) and **WiX Toolset v5** (`wix` CLI + `WixToolset.UI.wixext` & `WixToolset.Util.wixext`)
 
 ### Build & Run Unit Tests
 ```powershell
@@ -104,7 +105,7 @@ This builds `antipop_dac_cli.exe`, `antipop_dac_tray.exe`, `antipop_dac_configur
 # Install binaries, Start Menu shortcuts & Apps/Features uninstaller:
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 -LaunchConfigurator
 
-# Build portable ZIP (and Setup EXE if Inno Setup 6 is installed) into dist\:
+# Build portable ZIP (and Setup EXE / MSI when Inno Setup 6 & WiX v5 are installed) into dist\:
 powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1
 ```
 

@@ -1,0 +1,102 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+
+  <Package Name="Window Anti-Pop Adaptive DAC"
+           Manufacturer="Biribiribzzt"
+           Version="$(var.AppVersion).0"
+           UpgradeCode="8D6B5F2E-3A91-4E5B-9A41-2C6F8C2A7D90"
+           Scope="perMachine"
+           InstallerVersion="500"
+           Compressed="yes">
+
+    <SummaryInformation Description="Window Anti-Pop Adaptive DAC Driver &amp; Configurator"
+                        Manufacturer="Biribiribzzt" />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="!(bindpath.RepoRoot)\installer\LICENSE.rtf" />
+    <ui:WixUI Id="WixUI_InstallDir" />
+
+    <util:CloseApplication Id="CloseAntiPopTray"
+                           Target="antipop_dac_tray.exe"
+                           CloseMessage="yes"
+                           RebootPrompt="no" />
+    <util:CloseApplication Id="CloseLegacyTray"
+                           Target="echoa_uac2_tray.exe"
+                           CloseMessage="yes"
+                           RebootPrompt="no" />
+    <util:CloseApplication Id="CloseConfigurator"
+                           Target="antipop_dac_configurator.exe"
+                           CloseMessage="yes"
+                           RebootPrompt="no" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Window Anti-Pop Adaptive DAC">
+        <Directory Id="ScriptsFolder" Name="scripts" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Window Anti-Pop Adaptive DAC" />
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="Window Anti-Pop Adaptive DAC" Level="1">
+      <ComponentGroupRef Id="AppBinariesGroup" />
+      <ComponentGroupRef Id="AppScriptsGroup" />
+      <ComponentGroupRef Id="AppShortcutsGroup" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppBinariesGroup" Directory="INSTALLFOLDER">
+      <Component Id="ConfiguratorExeComp" Guid="6F7B1E41-2E1A-4D87-B0F5-1182C3C5A001">
+        <File Id="ConfiguratorExe" Source="!(bindpath.RepoRoot)\build\antipop_dac_configurator.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="TrayExeComp" Guid="6F7B1E41-2E1A-4D87-B0F5-1182C3C5A002">
+        <File Id="TrayExe" Source="!(bindpath.RepoRoot)\build\antipop_dac_tray.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="CliExeComp" Guid="6F7B1E41-2E1A-4D87-B0F5-1182C3C5A003">
+        <File Id="CliExe" Source="!(bindpath.RepoRoot)\build\antipop_dac_cli.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="WdiSimpleExeComp" Guid="6F7B1E41-2E1A-4D87-B0F5-1182C3C5A004">
+        <File Id="WdiSimpleExe" Source="!(bindpath.RepoRoot)\build\wdi-simple.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="DocsComp" Guid="6F7B1E41-2E1A-4D87-B0F5-1182C3C5A005">
+        <File Id="ReadmeMd" Source="!(bindpath.RepoRoot)\README.md" KeyPath="yes" />
+        <File Id="LicenseTxt" Source="!(bindpath.RepoRoot)\LICENSE" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="AppScriptsGroup" Directory="ScriptsFolder">
+      <Component Id="RollbackScriptComp" Guid="6F7B1E41-2E1A-4D87-B0F5-1182C3C5A006">
+        <File Id="RollbackPs1" Source="!(bindpath.RepoRoot)\scripts\rollback_usbaudio2.ps1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="AppShortcutsGroup" Directory="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcutsComp" Guid="6F7B1E41-2E1A-4D87-B0F5-1182C3C5A007">
+        <Shortcut Id="ConfiguratorShortcut"
+                  Name="Anti-Pop DAC Configurator"
+                  Description="Select UAC2 DACs, bind WHQL libusbK, and check VB-Cable health"
+                  Target="[INSTALLFOLDER]antipop_dac_configurator.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <Shortcut Id="TrayShortcut"
+                  Name="Anti-Pop DAC Tray"
+                  Description="Run the Anti-Pop Adaptive DAC background tray bridge"
+                  Target="[INSTALLFOLDER]antipop_dac_tray.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RemoveFolder Id="RemoveAppProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKLM"
+                       Key="Software\Biribiribzzt\AntiPopDac"
+                       Name="Installed"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Fragment>
+
+</Wix>

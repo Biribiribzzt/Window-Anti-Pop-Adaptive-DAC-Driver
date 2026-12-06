@@ -1,7 +1,9 @@
 [CmdletBinding()]
 param(
+    [string]$Version = "1.1.0",
     [switch]$SkipBuild,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [switch]$RequireAllInstallers
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +11,10 @@ $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $buildDir = Join-Path $repoRoot "build"
 $distDir = Join-Path $repoRoot "dist"
+$verNorm = ($Version -replace '^v', '').Trim()
+if (-not $verNorm) {
+    $verNorm = "1.1.0"
+}
 
 Push-Location $repoRoot
 try {
@@ -27,7 +33,7 @@ try {
         New-Item -ItemType Directory -Force -Path $distDir | Out-Null
     }
 
-    $stageDir = Join-Path $distDir "AntiPopDac-win64-portable"
+    $stageDir = Join-Path $distDir "AntiPopDac-v$verNorm-win64-portable"
     if (Test-Path $stageDir) {
         Remove-Item -Recurse -Force $stageDir
     }
@@ -57,7 +63,7 @@ try {
     Copy-Item (Join-Path $repoRoot "scripts\rollback_usbaudio2.ps1") (Join-Path $stageDir "scripts\rollback_usbaudio2.ps1") -Force
     Copy-Item (Join-Path $repoRoot "scripts\setup_winusb.ps1") (Join-Path $stageDir "scripts\setup_winusb.ps1") -Force
 
-    $zipPath = Join-Path $distDir "AntiPopDac-win64-portable.zip"
+    $zipPath = Join-Path $distDir "AntiPopDac-v$verNorm-win64-portable.zip"
     if (Test-Path $zipPath) {
         Remove-Item -Force $zipPath
     }
@@ -65,6 +71,10 @@ try {
     Remove-Item -Recurse -Force $stageDir
     Write-Host "[package] Created $zipPath"
 
+    $setupExePath = Join-Path $distDir "AntiPopDac-v$verNorm-win64-Setup.exe"
+    if (Test-Path $setupExePath) {
+        Remove-Item -Force $setupExePath
+    }
     $isccCandidates = @(
         (Get-Command iscc -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }),
         "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
@@ -74,14 +84,46 @@ try {
 
     $issPath = Join-Path $repoRoot "installer\AntiPopDacSetup.iss"
     if ($iscc -and (Test-Path $issPath)) {
-        Write-Host "[package] Building Windows Setup via Inno Setup ($iscc) ..."
-        & $iscc $issPath
+        Write-Host "[package] Building Windows Setup EXE via Inno Setup ($iscc) ..."
+        & $iscc "/DMyAppVersion=$verNorm" $issPath
         if ($LASTEXITCODE -ne 0) {
             throw "ISCC failed with exit code $LASTEXITCODE"
         }
-        Write-Host "[package] Created dist\AntiPopDac-Setup-win64.exe"
+        Write-Host "[package] Created $setupExePath"
     } else {
-        Write-Host "[package] Inno Setup (ISCC.exe) not found locally; skipped .exe setup build (GitHub Actions builds it automatically)."
+        Write-Host "[package] Inno Setup (ISCC.exe) not found locally; skipped .exe setup build."
+    }
+
+    $msiPath = Join-Path $distDir "AntiPopDac-v$verNorm-win64.msi"
+    if (Test-Path $msiPath) {
+        Remove-Item -Force $msiPath
+    }
+    $wixCmd = Get-Command wix -ErrorAction SilentlyContinue
+    $wxsPath = Join-Path $repoRoot "installer\AntiPopDac.wxs"
+    if ($wixCmd -and (Test-Path $wxsPath)) {
+        Write-Host "[package] Building Windows MSI via WiX ($($wixCmd.Source)) ..."
+        & $wixCmd.Source build $wxsPath `
+            -arch x64 `
+            -d "AppVersion=$verNorm" `
+            -b "RepoRoot=$repoRoot" `
+            -ext WixToolset.UI.wixext `
+            -ext WixToolset.Util.wixext `
+            -o $msiPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "WiX build failed with exit code $LASTEXITCODE"
+        }
+        Write-Host "[package] Created $msiPath"
+    } else {
+        Write-Host "[package] WiX CLI (wix.exe) not found locally; skipped .msi build."
+    }
+
+    if ($RequireAllInstallers) {
+        foreach ($expected in @($zipPath, $setupExePath, $msiPath)) {
+            if (-not (Test-Path $expected) -or ((Get-Item $expected).Length -le 0)) {
+                throw "Required release artifact missing or empty: $expected"
+            }
+        }
+        Write-Host "[package] All 3 release artifacts (.exe, .msi, .zip) verified!"
     }
 }
 finally {
