@@ -20,7 +20,8 @@ namespace echoa {
 namespace {
 
 constexpr wchar_t kRunSubkey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t kRunValueName[] = L"EchoAUac2Tray";
+constexpr wchar_t kRunValueName[] = L"AntiPopDacTray";
+constexpr wchar_t kLegacyRunValueName[] = L"EchoAUac2Tray";
 constexpr uint64_t kMaxLogBytes = 512ULL * 1024ULL;
 constexpr size_t kMaxConfigBytes = 1024ULL * 1024ULL;
 
@@ -48,6 +49,13 @@ std::string to_lower_ascii(std::string s) {
     return s;
 }
 
+std::string strip_quotes(std::string s) {
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        s = s.substr(1, s.size() - 2);
+    }
+    return trim_ascii(s);
+}
+
 bool ensure_directory_recursive(const std::wstring& dir) {
     if (dir.empty()) {
         return false;
@@ -68,7 +76,6 @@ bool ensure_directory_recursive(const std::wstring& dir) {
     size_t pos = clean.find_last_of(L"\\/");
     if (pos != std::wstring::npos && pos > 0) {
         std::wstring parent = clean.substr(0, pos);
-        // Avoid recursing into bare drive root like "C:"
         if (!(parent.size() == 2 && parent[1] == L':')) {
             ensure_directory_recursive(parent);
         }
@@ -109,6 +116,23 @@ std::wstring get_env_var(const wchar_t* name) {
     return buf;
 }
 
+std::wstring get_local_app_data_base() {
+    std::wstring base = get_env_var(L"LOCALAPPDATA");
+    if (base.empty()) {
+        std::wstring profile = get_env_var(L"USERPROFILE");
+        if (!profile.empty()) {
+            base = profile + L"\\AppData\\Local";
+        }
+    }
+    if (base.empty()) {
+        base = L".";
+    }
+    while (base.size() > 1 && (base.back() == L'\\' || base.back() == L'/')) {
+        base.pop_back();
+    }
+    return base;
+}
+
 bool parse_hex_u16_str(const std::string& raw, uint16_t& out) {
     std::string s = trim_ascii(raw);
     if (s.empty()) {
@@ -131,6 +155,38 @@ bool parse_hex_u16_str(const std::string& raw, uint16_t& out) {
         return false;
     }
     out = static_cast<uint16_t>(val);
+    return true;
+}
+
+bool parse_mi_str(const std::string& raw, int16_t& out) {
+    std::string s = to_lower_ascii(trim_ascii(raw));
+    if (s.empty()) {
+        return false;
+    }
+    if (s == "-1" || s == "single" || s == "auto" || s == "none") {
+        out = -1;
+        return true;
+    }
+    if (s.rfind("mi_", 0) == 0) {
+        s = s.substr(3);
+        uint16_t v = 0;
+        if (parse_hex_u16_str(s, v) && v <= 255U) {
+            out = static_cast<int16_t>(v);
+            return true;
+        }
+        return false;
+    }
+    for (char ch : s) {
+        if (!std::isdigit(static_cast<unsigned char>(ch))) {
+            return false;
+        }
+    }
+    char* end = nullptr;
+    long val = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || *end != '\0' || val < 0 || val > 255) {
+        return false;
+    }
+    out = static_cast<int16_t>(val);
     return true;
 }
 
@@ -239,20 +295,7 @@ std::wstring utf8_to_wide(const std::string& s) {
 }
 
 std::wstring get_app_data_dir() {
-    std::wstring base = get_env_var(L"LOCALAPPDATA");
-    if (base.empty()) {
-        std::wstring profile = get_env_var(L"USERPROFILE");
-        if (!profile.empty()) {
-            base = profile + L"\\AppData\\Local";
-        }
-    }
-    if (base.empty()) {
-        base = L".";
-    }
-    while (base.size() > 1 && (base.back() == L'\\' || base.back() == L'/')) {
-        base.pop_back();
-    }
-    std::wstring dir = base + L"\\EchoAUac2";
+    std::wstring dir = get_local_app_data_base() + L"\\AntiPopDac";
     ensure_directory_recursive(dir);
     return dir;
 }
@@ -262,7 +305,57 @@ std::wstring get_default_config_path() {
 }
 
 std::wstring get_default_log_path() {
-    return get_app_data_dir() + L"\\echoa_tray.log";
+    return get_app_data_dir() + L"\\antipop_dac_tray.log";
+}
+
+std::wstring get_tools_dir() {
+    std::wstring dir = get_app_data_dir() + L"\\tools";
+    ensure_directory_recursive(dir);
+    return dir;
+}
+
+std::wstring get_legacy_config_path() {
+    return get_local_app_data_base() + L"\\EchoAUac2\\config.ini";
+}
+
+bool migrate_legacy_config_if_needed(const std::wstring& new_cfg_path, const std::wstring& legacy_cfg_path) {
+    if (new_cfg_path.empty() || legacy_cfg_path.empty()) {
+        return false;
+    }
+    if (GetFileAttributesW(new_cfg_path.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+    if (GetFileAttributesW(legacy_cfg_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+
+    TrayConfig cfg;
+    if (!load_tray_config(legacy_cfg_path, cfg)) {
+        return false;
+    }
+    cfg.auto_select_dac = true;
+    if (cfg.vid != 0 && cfg.pid != 0) {
+        if (cfg.vid == 0x3302 && cfg.pid == 0x12C5 && cfg.mi < 0) {
+            cfg.mi = 0;
+        }
+        bool has_profile = false;
+        for (const auto& p : cfg.profiles) {
+            if (p.vid == cfg.vid && p.pid == cfg.pid) {
+                has_profile = true;
+                break;
+            }
+        }
+        if (!has_profile) {
+            DacProfile dp;
+            dp.vid = cfg.vid;
+            dp.pid = cfg.pid;
+            dp.mi = cfg.mi;
+            dp.enabled = true;
+            dp.name = (cfg.vid == 0x3302 && cfg.pid == 0x12C5) ? "Moondrop Echo-A" : "Migrated USB DAC";
+            cfg.profiles.push_back(std::move(dp));
+        }
+    }
+    return save_tray_config(new_cfg_path, cfg);
 }
 
 bool load_tray_config(const std::wstring& path, TrayConfig& cfg) {
@@ -315,6 +408,25 @@ bool load_tray_config(const std::wstring& path, TrayConfig& cfg) {
         contents.erase(0, 3);
     }
 
+    bool in_dac_section = false;
+    DacProfile cur_dac{};
+    auto flush_dac = [&]() {
+        if (in_dac_section && cur_dac.vid != 0 && cur_dac.pid != 0) {
+            bool dup = false;
+            for (const auto& ex : cfg.profiles) {
+                if (ex.vid == cur_dac.vid && ex.pid == cur_dac.pid && ex.mi == cur_dac.mi) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                cfg.profiles.push_back(cur_dac);
+            }
+        }
+        in_dac_section = false;
+        cur_dac = DacProfile{};
+    };
+
     std::istringstream iss(contents);
     std::string line;
     while (std::getline(iss, line)) {
@@ -326,6 +438,12 @@ bool load_tray_config(const std::wstring& path, TrayConfig& cfg) {
             continue;
         }
         if (trimmed.front() == '[' && trimmed.back() == ']') {
+            flush_dac();
+            std::string sec = to_lower_ascii(trim_ascii(trimmed.substr(1, trimmed.size() - 2)));
+            if (sec.rfind("dac.", 0) == 0) {
+                in_dac_section = true;
+                cur_dac = DacProfile{};
+            }
             continue;
         }
 
@@ -337,6 +455,33 @@ bool load_tray_config(const std::wstring& path, TrayConfig& cfg) {
         std::string key = to_lower_ascii(trim_ascii(trimmed.substr(0, eq)));
         std::string val = trim_ascii(trimmed.substr(eq + 1));
 
+        if (in_dac_section) {
+            if (key == "name") {
+                cur_dac.name = strip_quotes(val);
+            } else if (key == "vid") {
+                uint16_t v = 0;
+                if (parse_hex_u16_str(val, v) && v != 0) {
+                    cur_dac.vid = v;
+                }
+            } else if (key == "pid") {
+                uint16_t v = 0;
+                if (parse_hex_u16_str(val, v) && v != 0) {
+                    cur_dac.pid = v;
+                }
+            } else if (key == "mi") {
+                int16_t m = -1;
+                if (parse_mi_str(val, m)) {
+                    cur_dac.mi = m;
+                }
+            } else if (key == "enabled") {
+                bool b = true;
+                if (parse_bool_str(val, b)) {
+                    cur_dac.enabled = b;
+                }
+            }
+            continue;
+        }
+
         if (key == "vid") {
             uint16_t v = 0;
             if (parse_hex_u16_str(val, v) && v != 0) {
@@ -346,6 +491,16 @@ bool load_tray_config(const std::wstring& path, TrayConfig& cfg) {
             uint16_t v = 0;
             if (parse_hex_u16_str(val, v) && v != 0) {
                 cfg.pid = v;
+            }
+        } else if (key == "mi") {
+            int16_t m = -1;
+            if (parse_mi_str(val, m)) {
+                cfg.mi = m;
+            }
+        } else if (key == "auto_select_dac") {
+            bool b = true;
+            if (parse_bool_str(val, b)) {
+                cfg.auto_select_dac = b;
             }
         } else if (key == "rate") {
             uint32_t v = 0;
@@ -378,16 +533,14 @@ bool load_tray_config(const std::wstring& path, TrayConfig& cfg) {
                 cfg.adaptive_buffer = b;
             }
         } else if (key == "input") {
-            if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
-                val = val.substr(1, val.size() - 2);
-            }
-            val = trim_ascii(val);
-            if (!val.empty()) {
-                cfg.input = val;
+            std::string cleaned = strip_quotes(val);
+            if (!cleaned.empty()) {
+                cfg.input = cleaned;
             }
         }
     }
 
+    flush_dac();
     return true;
 }
 
@@ -398,10 +551,12 @@ bool save_tray_config(const std::wstring& path, const TrayConfig& cfg) {
     ensure_parent_dir(path);
 
     std::ostringstream oss;
-    oss << "[echoa]\r\n"
+    oss << "[general]\r\n"
         << "vid=" << std::uppercase << std::hex << std::setw(4) << std::setfill('0') << cfg.vid << "\r\n"
         << "pid=" << std::uppercase << std::hex << std::setw(4) << std::setfill('0') << cfg.pid << "\r\n"
         << std::dec
+        << "mi=" << cfg.mi << "\r\n"
+        << "auto_select_dac=" << (cfg.auto_select_dac ? "true" : "false") << "\r\n"
         << "rate=" << cfg.rate << "\r\n"
         << "buffer_ms=" << cfg.buffer_ms << "\r\n"
         << "urb_ms=" << cfg.urb_ms << "\r\n"
@@ -409,6 +564,21 @@ bool save_tray_config(const std::wstring& path, const TrayConfig& cfg) {
         << "volume_sync=" << (cfg.volume_sync ? "true" : "false") << "\r\n"
         << "adaptive_buffer=" << (cfg.adaptive_buffer ? "true" : "false") << "\r\n"
         << "input=" << cfg.input << "\r\n";
+
+    size_t dac_idx = 0;
+    for (const auto& p : cfg.profiles) {
+        if (p.vid == 0 || p.pid == 0) {
+            continue;
+        }
+        oss << "\r\n[dac." << dac_idx++ << "]\r\n"
+            << "name=" << p.name << "\r\n"
+            << "vid=" << std::uppercase << std::hex << std::setw(4) << std::setfill('0') << p.vid << "\r\n"
+            << "pid=" << std::uppercase << std::hex << std::setw(4) << std::setfill('0') << p.pid << "\r\n"
+            << std::dec
+            << "mi=" << p.mi << "\r\n"
+            << "enabled=" << (p.enabled ? "true" : "false") << "\r\n";
+    }
+
     const std::string data = oss.str();
 
     const std::wstring tmp_path = path + L".tmp";
@@ -432,7 +602,6 @@ bool save_tray_config(const std::wstring& path, const TrayConfig& cfg) {
         DeleteFileW(tmp_path.c_str());
     }
 
-    // Fallback direct write
     h = CreateFileW(path.c_str(),
                     GENERIC_WRITE,
                     0,
@@ -471,7 +640,6 @@ bool is_startup_enabled() {
         return false;
     }
 
-    // Check non-whitespace content
     for (wchar_t wc : buf) {
         if (wc == L'\0') {
             break;
@@ -505,6 +673,7 @@ bool set_startup_enabled(bool enable, const std::wstring& exe_path, std::string&
         const DWORD byte_len = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
         rc = RegSetValueExW(hKey, kRunValueName, 0, REG_SZ,
                             reinterpret_cast<const BYTE*>(value.c_str()), byte_len);
+        RegDeleteValueW(hKey, kLegacyRunValueName);
         RegCloseKey(hKey);
         if (rc != ERROR_SUCCESS) {
             err = "RegSetValueExW failed: " + format_win32_error(static_cast<DWORD>(rc));
@@ -523,6 +692,7 @@ bool set_startup_enabled(bool enable, const std::wstring& exe_path, std::string&
         return false;
     }
     rc = RegDeleteValueW(hKey, kRunValueName);
+    RegDeleteValueW(hKey, kLegacyRunValueName);
     RegCloseKey(hKey);
     if (rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND) {
         err = "RegDeleteValueW failed: " + format_win32_error(static_cast<DWORD>(rc));

@@ -1,0 +1,61 @@
+name: Build and Release Windows Package
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate MinGW-w64 toolchain
+        id: mingw
+        shell: pwsh
+        run: |
+          $gxx = (Get-Command g++ -ErrorAction SilentlyContinue).Source
+          if (-not $gxx -and (Test-Path "C:\msys64\mingw64\bin\g++.exe")) {
+            "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $gxx = "C:\msys64\mingw64\bin\g++.exe"
+          }
+          if (-not $gxx) {
+            throw "MinGW-w64 g++ not found on runner."
+          }
+          "compiler=$gxx" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Using compiler: $gxx"
+
+      - name: Build bundled WHQL libusbK helper (wdi-simple.exe)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_wdi_simple.ps1 -Compiler gcc
+
+      - name: Build & Run All Tests
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Test -Compiler "${{ steps.mingw.outputs.compiler }}"
+
+      - name: Package Portable ZIP and Windows Setup Installer
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -SkipBuild -SkipTests
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntiPopDac-Windows-x64
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

@@ -133,7 +133,7 @@ struct LibusbKApi {
         dll = LoadLibraryW(L"libusbK.dll");
         if (dll == nullptr) {
             err = "LoadLibraryW(libusbK.dll) failed (error " + std::to_string(GetLastError()) +
-                  "). Install libusbK via Zadig on MI_00.";
+                  "). Bind libusbK in the Anti-Pop DAC Configurator.";
             return false;
         }
 
@@ -267,7 +267,8 @@ struct AvrtGuard {
 struct UsbDeviceCandidate {
     std::wstring path;
     DriverBackend backend = DriverBackend::None;
-    bool is_mi00 = false;
+    bool exact_mi = false;
+    bool has_mi = false;
 };
 
 std::vector<GUID> read_device_interface_guids(HDEVINFO dev_info, SP_DEVINFO_DATA& dev_data) {
@@ -326,10 +327,16 @@ std::vector<GUID> read_device_interface_guids(HDEVINFO dev_info, SP_DEVINFO_DATA
     return guids;
 }
 
+std::wstring format_mi_tag(int16_t mi) {
+    std::wostringstream oss;
+    oss << L"&MI_" << std::hex << std::uppercase << std::setw(2) << std::setfill(L'0') << (mi & 0xFF);
+    return oss.str();
+}
+
 void enumerate_interface_paths_for_guid(
     const GUID& guid,
-    const std::wstring& vid_pid_mi00,
     const std::wstring& vid_pid,
+    int16_t target_mi,
     DWORD expected_devinst,
     bool check_devinst,
     DriverBackend backend,
@@ -339,6 +346,8 @@ void enumerate_interface_paths_for_guid(
     if (if_info.h == INVALID_HANDLE_VALUE) {
         return;
     }
+
+    const std::wstring expected_mi_tag = (target_mi >= 0) ? (vid_pid + format_mi_tag(target_mi)) : std::wstring{};
 
     SP_DEVICE_INTERFACE_DATA if_data{};
     if_data.cbSize = sizeof(if_data);
@@ -364,12 +373,15 @@ void enumerate_interface_paths_for_guid(
 
         std::wstring path(detail->DevicePath);
         std::wstring upper = to_upper_w(path);
-        const bool is_mi00 = upper.find(vid_pid_mi00) != std::wstring::npos;
-        const bool is_non_composite = !is_mi00 &&
-                                      upper.find(vid_pid) != std::wstring::npos &&
-                                      upper.find(L"&MI_") == std::wstring::npos;
-        if (is_mi00 || is_non_composite) {
-            out_candidates.push_back(UsbDeviceCandidate{std::move(path), backend, is_mi00});
+        if (upper.find(vid_pid) == std::wstring::npos) {
+            continue;
+        }
+
+        const bool has_mi = upper.find(L"&MI_") != std::wstring::npos;
+        const bool is_exact_mi = (target_mi >= 0) && (upper.find(expected_mi_tag) != std::wstring::npos);
+        const bool match = (target_mi >= 0) ? is_exact_mi : true;
+        if (match) {
+            out_candidates.push_back(UsbDeviceCandidate{std::move(path), backend, is_exact_mi, has_mi});
         }
     }
 }
@@ -377,13 +389,14 @@ void enumerate_interface_paths_for_guid(
 std::vector<UsbDeviceCandidate> find_usb_candidate_paths(
     uint16_t vid,
     uint16_t pid,
+    int16_t target_mi,
     std::string& non_supported_note)
 {
     std::wostringstream vp_ss;
     vp_ss << L"VID_" << std::hex << std::uppercase << std::setw(4) << std::setfill(L'0') << vid
           << L"&PID_" << std::setw(4) << std::setfill(L'0') << pid;
     const std::wstring vid_pid = vp_ss.str();
-    const std::wstring vid_pid_mi00 = vid_pid + L"&MI_00";
+    const std::wstring expected_mi_tag = (target_mi >= 0) ? (vid_pid + format_mi_tag(target_mi)) : std::wstring{};
 
     std::vector<UsbDeviceCandidate> raw_candidates;
 
@@ -397,11 +410,13 @@ std::vector<UsbDeviceCandidate> find_usb_candidate_paths(
                 continue;
             }
             const std::wstring inst_upper = to_upper_w(id_buf);
-            const bool is_mi00 = inst_upper.find(vid_pid_mi00) != std::wstring::npos;
-            const bool is_non_composite = !is_mi00 &&
-                                          inst_upper.find(vid_pid) != std::wstring::npos &&
-                                          inst_upper.find(L"&MI_") == std::wstring::npos;
-            if (!is_mi00 && !is_non_composite) {
+            if (inst_upper.find(vid_pid) == std::wstring::npos) {
+                continue;
+            }
+
+            const bool has_mi = inst_upper.find(L"&MI_") != std::wstring::npos;
+            const bool is_exact_mi = (target_mi >= 0) && (inst_upper.find(expected_mi_tag) != std::wstring::npos);
+            if (target_mi >= 0 && !is_exact_mi) {
                 continue;
             }
 
@@ -419,17 +434,27 @@ std::vector<UsbDeviceCandidate> find_usb_candidate_paths(
                 svc_upper = to_upper_w(svc_buf);
             }
 
+            // Never treat the composite parent driver (USBCCGP) as a direct WinUSB/libusbK target.
+            if (svc_upper == L"USBCCGP") {
+                if (non_supported_note.empty()) {
+                    non_supported_note = "Found " + narrow_ascii(inst_upper) +
+                                         " composite parent ('USBCCGP'); waiting for audio MI_xx interface binding.";
+                }
+                continue;
+            }
+
             DriverBackend backend = DriverBackend::None;
             if (svc_upper == L"LIBUSBK") {
                 backend = DriverBackend::LibusbK;
             } else if (svc_upper == L"WINUSB") {
                 backend = DriverBackend::WinUsb;
             } else {
-                if (is_mi00 || non_supported_note.empty()) {
+                // Only note non-HID audio or exact-target nodes.
+                if (svc_upper != L"HIDUSB" && (is_exact_mi || !has_mi || svc_upper == L"USBAUDIO2" || non_supported_note.empty())) {
                     non_supported_note = "Found " + narrow_ascii(inst_upper) +
-                                      " bound to service '" +
-                                      (svc_upper.empty() ? std::string("none") : narrow_ascii(svc_upper)) +
-                                      "' instead of libusbK/WinUSB.";
+                                         " bound to service '" +
+                                         (svc_upper.empty() ? std::string("none") : narrow_ascii(svc_upper)) +
+                                         "' instead of libusbK/WinUSB.";
                 }
                 continue;
             }
@@ -438,15 +463,17 @@ std::vector<UsbDeviceCandidate> find_usb_candidate_paths(
             guids.push_back(kGuidDevInterfaceUsbDevice);
             for (const GUID& g : guids) {
                 enumerate_interface_paths_for_guid(
-                    g, vid_pid_mi00, vid_pid, dev_data.DevInst, true, backend, raw_candidates);
+                    g, vid_pid, target_mi, dev_data.DevInst, true, backend, raw_candidates);
             }
         }
     }
 
-    // Prioritize: LibusbK > WinUsb, and MI_00 > non-composite; deduplicate by path.
+    // Prioritize: LibusbK > WinUsb, exact MI > any MI_xx > non-composite; deduplicate by path.
     auto rank = [](const UsbDeviceCandidate& c) -> int {
-        int r = (c.backend == DriverBackend::LibusbK) ? 10 : 0;
-        if (c.is_mi00) {
+        int r = (c.backend == DriverBackend::LibusbK) ? 20 : 0;
+        if (c.exact_mi) {
+            r += 10;
+        } else if (c.has_mi) {
             r += 5;
         }
         return r;
@@ -1671,16 +1698,20 @@ bool WinUsbUac2Streamer::open(const IsoStreamConfig& cfg, std::string& err) {
     impl_->backend_warning_msg.clear();
 
     std::string non_supported_note;
-    std::vector<UsbDeviceCandidate> candidates = find_usb_candidate_paths(cfg.vid, cfg.pid, non_supported_note);
+    std::vector<UsbDeviceCandidate> candidates =
+        find_usb_candidate_paths(cfg.vid, cfg.pid, cfg.mi, non_supported_note);
     if (candidates.empty()) {
         if (!non_supported_note.empty()) {
-            err = non_supported_note + " Bind libusbK (v3.1.0.0) to MI_00 with Zadig before streaming.";
+            err = non_supported_note + " Open Anti-Pop DAC Configurator to bind libusbK to the audio interface.";
         } else {
             std::ostringstream oss;
             oss << "No libusbK/WinUSB interface found for VID_"
                 << std::hex << std::uppercase << std::setw(4) << std::setfill('0') << cfg.vid
-                << "&PID_" << std::setw(4) << std::setfill('0') << cfg.pid
-                << ". Check USB connection and libusbK driver binding on MI_00.";
+                << "&PID_" << std::setw(4) << std::setfill('0') << cfg.pid;
+            if (cfg.mi >= 0) {
+                oss << "&MI_" << std::setw(2) << std::setfill('0') << (cfg.mi & 0xFF);
+            }
+            oss << ". Check USB connection and bind libusbK in Anti-Pop DAC Configurator.";
             err = oss.str();
         }
         return false;
@@ -1917,7 +1948,7 @@ bool WinUsbUac2Streamer::open(const IsoStreamConfig& cfg, std::string& err) {
             std::ostringstream warn_ss;
             warn_ss << "Opened on WinUSB fallback with MaximumBytesPerInterval="
                     << impl_->out_pipe.MaximumBytesPerInterval << " > nominal " << nominal_bpi
-                    << " B/interval; switch MI_00 to libusbK in Zadig for exact "
+                    << " B/interval; switch the DAC audio interface to libusbK in Anti-Pop DAC Configurator for exact "
                     << cfg.sample_rate << " Hz microframe pacing.";
             impl_->backend_warning_msg = warn_ss.str();
             std::cerr << "[WARN] " << impl_->backend_warning_msg << "\n";

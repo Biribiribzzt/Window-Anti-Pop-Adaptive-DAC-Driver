@@ -9,8 +9,20 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not (Test-Path $Compiler)) {
-    Write-Error "Compiler not found at: $Compiler"
-    exit 1
+    $cmdFound = Get-Command g++ -ErrorAction SilentlyContinue
+    if ($cmdFound) {
+        $Compiler = $cmdFound.Source
+    } else {
+        Write-Error "Compiler not found at: $Compiler"
+        exit 1
+    }
+}
+
+$compilerDir = Split-Path -Parent $Compiler
+$windres = Join-Path $compilerDir "windres.exe"
+if (-not (Test-Path $windres)) {
+    $wrCmd = Get-Command windres -ErrorAction SilentlyContinue
+    $windres = if ($wrCmd) { $wrCmd.Source } else { $null }
 }
 
 Push-Location $PSScriptRoot
@@ -26,9 +38,22 @@ try {
         New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
     }
 
+    $resObj = $null
+    $rcPath = Join-Path $PSScriptRoot "resources\app.rc"
+    if ($windres -and (Test-Path $rcPath)) {
+        $resOut = "build/app_res.o"
+        Write-Host "[build] Compiling resource manifest $rcPath -> $resOut"
+        & $windres $rcPath -O coff -o $resOut
+        if ($LASTEXITCODE -ne 0) {
+            throw "windres failed with exit code $LASTEXITCODE"
+        }
+        $resObj = $resOut
+    }
+
     $cxxFlags = @("-std=c++20", "-O2", "-Wall", "-Wextra", "-Iinclude")
     $commonLibs = @("-lwinusb", "-lsetupapi", "-lole32", "-lavrt", "-luuid")
-    $trayLibs = @("-lshell32", "-luser32", "-lgdi32", "-ladvapi32")
+    $guiLibs = @("-lshell32", "-luser32", "-lgdi32", "-ladvapi32")
+    $configuratorLibs = @("-lsetupapi", "-lole32", "-luuid", "-lshell32", "-luser32", "-lgdi32", "-ladvapi32", "-lcomctl32", "-lcomdlg32", "-lwinhttp", "-luxtheme")
 
     function Invoke-GxxBuild {
         param(
@@ -36,6 +61,7 @@ try {
             [string[]]$Sources,
             [string]$OutputExe,
             [string[]]$ExtraFlags = @(),
+            [string[]]$Libs = $commonLibs,
             [string[]]$ExtraLibs = @(),
             [switch]$AllowFileLock
         )
@@ -45,7 +71,7 @@ try {
         $argsList += $ExtraFlags
         $argsList += $Sources
         $argsList += @("-o", $OutputExe)
-        $argsList += $commonLibs
+        $argsList += $Libs
         $argsList += $ExtraLibs
 
         $prevPref = $ErrorActionPreference
@@ -69,30 +95,51 @@ try {
         return $true
     }
 
-    $mainExe = "build/echoa_uac2.exe"
-    $trayExe = "build/echoa_uac2_tray.exe"
+    $cliExe = "build/antipop_dac_cli.exe"
+    $trayExe = "build/antipop_dac_tray.exe"
+    $cfgExe = "build/antipop_dac_configurator.exe"
     $testUsbExe = "build/test_uac2_descriptors.exe"
     $testDspExe = "build/test_audio_dsp.exe"
     $testTrayExe = "build/test_tray_config.exe"
 
     if (-not $TrayOnly) {
-        $null = Invoke-GxxBuild -TargetName "echoa_uac2" -Sources @(
+        $null = Invoke-GxxBuild -TargetName "antipop_dac_cli" -Sources @(
             "src/main.cpp",
             "src/uac2_descriptors.cpp",
             "src/winusb_uac2.cpp",
             "src/drift_resampler.cpp",
-            "src/wasapi_capture.cpp"
-        ) -OutputExe $mainExe -AllowFileLock
+            "src/wasapi_capture.cpp",
+            "src/cable_health.cpp",
+            "src/tray_config.cpp"
+        ) -OutputExe $cliExe -ExtraLibs @("-lshell32", "-ladvapi32") -AllowFileLock
     }
 
-    $null = Invoke-GxxBuild -TargetName "echoa_uac2_tray" -Sources @(
+    $traySources = @(
         "src/tray_main.cpp",
         "src/tray_config.cpp",
         "src/uac2_descriptors.cpp",
         "src/winusb_uac2.cpp",
         "src/drift_resampler.cpp",
         "src/wasapi_capture.cpp"
-    ) -OutputExe $trayExe -ExtraFlags @("-mwindows") -ExtraLibs $trayLibs -AllowFileLock
+    )
+    if ($resObj) { $traySources += $resObj }
+
+    $null = Invoke-GxxBuild -TargetName "antipop_dac_tray" -Sources $traySources `
+        -OutputExe $trayExe -ExtraFlags @("-mwindows") -ExtraLibs $guiLibs -AllowFileLock
+
+    if (-not $TrayOnly) {
+        $cfgSources = @(
+            "src/configurator_main.cpp",
+            "src/driver_manager.cpp",
+            "src/cable_health.cpp",
+            "src/tray_config.cpp",
+            "src/uac2_descriptors.cpp"
+        )
+        if ($resObj) { $cfgSources += $resObj }
+
+        $null = Invoke-GxxBuild -TargetName "antipop_dac_configurator" -Sources $cfgSources `
+            -OutputExe $cfgExe -ExtraFlags @("-mwindows") -Libs $configuratorLibs -AllowFileLock
+    }
 
     if (-not $TrayOnly -or $Test) {
         $null = Invoke-GxxBuild -TargetName "test_uac2_descriptors" -Sources @(
@@ -111,6 +158,12 @@ try {
             "src/tray_config.cpp",
             "tests/test_tray_config.cpp"
         ) -OutputExe $testTrayExe -ExtraLibs @("-ladvapi32")
+    }
+
+    $localWdi = Join-Path $PSScriptRoot "tools\wdi-simple.exe"
+    if (Test-Path $localWdi) {
+        Copy-Item $localWdi (Join-Path $buildDir "wdi-simple.exe") -Force
+        Write-Host "[build] Copied bundled tools/wdi-simple.exe -> build/wdi-simple.exe"
     }
 
     Write-Host "[build] Build steps completed."
@@ -142,6 +195,15 @@ try {
         & ".\$trayExe" --self-test
         if ($LASTEXITCODE -ne 0) {
             throw "$trayExe --self-test failed with exit code $LASTEXITCODE"
+        }
+
+        if (Test-Path $cfgExe) {
+            Write-Host ""
+            Write-Host "[test] Running $cfgExe --self-test ..."
+            & ".\$cfgExe" --self-test
+            if ($LASTEXITCODE -ne 0) {
+                throw "$cfgExe --self-test failed with exit code $LASTEXITCODE"
+            }
         }
 
         Write-Host ""

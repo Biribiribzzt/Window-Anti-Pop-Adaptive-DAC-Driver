@@ -257,6 +257,8 @@ void test_async_with_feedback_and_iad() {
     CHECK(sum.find("ClockSource=16") != std::string::npos);
     CHECK(sum.find("FeatureUnit=10") != std::string::npos);
     CHECK(sum.find("Async") != std::string::npos);
+    CHECK(topo.audio_iad_first_iface == 0);
+    CHECK(!topo.is_composite);
 }
 
 void test_adaptive_without_feedback_and_offset_iad() {
@@ -312,6 +314,8 @@ void test_adaptive_without_feedback_and_offset_iad() {
         CHECK(a.subslot_size == 4);
         CHECK(a.channels == 2);
     }
+    CHECK(topo.audio_iad_first_iface == 1);
+    CHECK(topo.is_composite);
 }
 
 void test_malformed_and_truncated_descriptors() {
@@ -482,6 +486,29 @@ void test_streamer_lifecycle_state() {
 
 } // namespace
 
+void test_device_record_and_discovery_smoke() {
+    echoa::Uac2DeviceRecord rec;
+    rec.vid = 0x3302;
+    rec.pid = 0x12C5;
+    rec.mi = 0;
+    rec.manufacturer = "Moondrop";
+    rec.product = "Echo-A";
+    rec.current_service = "libusbK";
+    CHECK(rec.vid_pid_hex() == "3302:12C5");
+    CHECK(rec.interface_label() == "MI_00");
+    CHECK(rec.display_name() == "Moondrop Echo-A");
+    CHECK(rec.is_bound_ready());
+
+    rec.mi = -1;
+    rec.current_service = "usbaudio2";
+    CHECK(rec.interface_label() == "Single");
+    CHECK(!rec.is_bound_ready());
+
+    std::string err;
+    auto devs = echoa::discover_uac2_devices(err);
+    (void)devs;
+}
+
 int main() {
     test_async_with_feedback_and_iad();
     test_adaptive_without_feedback_and_offset_iad();
@@ -490,6 +517,7 @@ int main() {
     test_kiso_abi_layout();
     test_build_iso_packet_schedule();
     test_streamer_lifecycle_state();
+    test_device_record_and_discovery_smoke();
 
     if (g_failures == 0) {
         std::cout << "[PASS] All test_uac2_descriptors checks passed.\n";

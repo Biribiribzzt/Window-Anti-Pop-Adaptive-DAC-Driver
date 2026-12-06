@@ -8,6 +8,7 @@
 #include "drift_resampler.hpp"
 #include "spsc_ring.hpp"
 #include "tray_config.hpp"
+#include "uac2_descriptors.hpp"
 #include "wasapi_capture.hpp"
 #include "winusb_uac2.hpp"
 
@@ -29,8 +30,10 @@
 
 namespace {
 
-constexpr wchar_t kMutexName[] = L"Local\\EchoAUac2TrayMutex";
-constexpr wchar_t kWindowClassName[] = L"EchoAUac2TrayHiddenWindow";
+constexpr wchar_t kMutexName[] = L"Local\\AntiPopDacTrayMutex";
+constexpr wchar_t kWindowClassName[] = L"AntiPopDacTrayHiddenWindow";
+constexpr wchar_t kRunSubkey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t kLegacyRunValueName[] = L"EchoAUac2Tray";
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT WM_TRAY_UPDATE = WM_APP + 2;
 constexpr UINT kTrayIconId = 1;
@@ -53,7 +56,19 @@ enum MenuCmd : UINT {
     IDM_OPEN_LOG = 1031,
     IDM_EXIT = 1041,
     IDM_INPUT_NORMAL = 1051,
-    IDM_INPUT_HIFI = 1052
+    IDM_INPUT_HIFI = 1052,
+    IDM_DAC_AUTO = 2000,
+    IDM_OPEN_CONFIGURATOR = 2001,
+    IDM_DAC_ITEM_BASE = 2100
+};
+
+struct MenuDacChoice {
+    std::string name;
+    uint16_t vid = 0;
+    uint16_t pid = 0;
+    int16_t mi = -1;
+    bool connected = false;
+    bool ready = false;
 };
 
 bool is_hifi_input_name(const std::string& input) {
@@ -105,6 +120,22 @@ std::string format_with_commas(uint32_t value) {
     return s;
 }
 
+std::string format_vid_pid_hex(uint16_t vid, uint16_t pid) {
+    std::ostringstream oss;
+    oss << std::uppercase << std::hex << std::setw(4) << std::setfill('0') << vid
+        << ":" << std::setw(4) << std::setfill('0') << pid;
+    return oss.str();
+}
+
+std::string format_mi_str(int16_t mi) {
+    if (mi < 0) {
+        return "Single";
+    }
+    std::ostringstream oss;
+    oss << "MI_" << std::uppercase << std::hex << std::setw(2) << std::setfill('0') << (mi & 0xFF);
+    return oss.str();
+}
+
 std::wstring get_current_exe_path() {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
@@ -123,6 +154,33 @@ std::wstring get_current_exe_path() {
     }
 }
 
+std::wstring get_exe_dir() {
+    std::wstring exe = get_current_exe_path();
+    size_t pos = exe.find_last_of(L"\\/");
+    if (pos == std::wstring::npos) {
+        return L".";
+    }
+    return exe.substr(0, pos);
+}
+
+void migrate_legacy_startup_entry_if_present(const std::wstring& new_exe_path) {
+    if (echoa::is_startup_enabled() || new_exe_path.empty()) {
+        return;
+    }
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunSubkey, 0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD type = 0;
+    DWORD bytes = 0;
+    LONG rc = RegQueryValueExW(hKey, kLegacyRunValueName, nullptr, &type, nullptr, &bytes);
+    RegCloseKey(hKey);
+    if (rc == ERROR_SUCCESS && bytes > sizeof(wchar_t)) {
+        std::string err;
+        (void)echoa::set_startup_enabled(true, new_exe_path, err);
+    }
+}
+
 HICON create_status_icon(int size, uint8_t r, uint8_t g, uint8_t b) {
     if (size <= 0) {
         return nullptr;
@@ -131,7 +189,7 @@ HICON create_status_icon(int size, uint8_t r, uint8_t g, uint8_t b) {
     BITMAPV5HEADER bi{};
     bi.bV5Size = sizeof(BITMAPV5HEADER);
     bi.bV5Width = size;
-    bi.bV5Height = -size; // top-down
+    bi.bV5Height = -size;
     bi.bV5Planes = 1;
     bi.bV5BitCount = 32;
     bi.bV5Compression = BI_BITFIELDS;
@@ -179,18 +237,15 @@ HICON create_status_icon(int size, uint8_t r, uint8_t g, uint8_t b) {
                 double cb = static_cast<double>(b);
 
                 if (dist > inner_r) {
-                    // Subtle dark rim around badge
                     cr *= 0.40;
                     cg *= 0.40;
                     cb *= 0.40;
                 } else if (dx + dy < -outer_r * 0.25) {
-                    // Subtle specular highlight in top-left quadrant
                     cr = std::min(255.0, cr + 28.0);
                     cg = std::min(255.0, cg + 28.0);
                     cb = std::min(255.0, cb + 28.0);
                 }
 
-                // Premultiply RGB by alpha for 32-bit ARGB HICON
                 out_r = static_cast<uint8_t>(std::lround(cr * alpha_f));
                 out_g = static_cast<uint8_t>(std::lround(cg * alpha_f));
                 out_b = static_cast<uint8_t>(std::lround(cb * alpha_f));
@@ -298,6 +353,8 @@ struct StatusIconSet {
 struct TrayTelemetry {
     TrayVisualState visual = TrayVisualState::Waiting;
     std::string status_text = "Waiting for device...";
+    std::string dac_label = "Auto DAC";
+    std::string dac_id_info;
     std::string backend_name = "-";
     std::string input_label = "Normal";
     uint32_t active_rate = 0;
@@ -314,6 +371,14 @@ struct TrayTelemetry {
     int vol_pct = 100;
 };
 
+struct ResolvedDacTarget {
+    uint16_t vid = 0;
+    uint16_t pid = 0;
+    int16_t mi = -1;
+    std::string label = "Auto DAC";
+    std::string id_info;
+};
+
 struct AppState {
     std::wstring config_path;
     std::wstring log_path;
@@ -321,6 +386,8 @@ struct AppState {
 
     HWND hwnd = nullptr;
     UINT msg_taskbar_created = 0;
+    UINT msg_reload_config = 0;
+    UINT msg_release_usb = 0;
     NOTIFYICONDATAW nid{};
     bool tray_added = false;
     TrayVisualState last_icon_state = TrayVisualState::Waiting;
@@ -337,6 +404,8 @@ struct AppState {
     bool device_event = false;
     bool usb_active = false;
 
+    std::vector<echoa::Uac2DeviceRecord> cached_dacs;
+    std::vector<MenuDacChoice> menu_dacs;
     TrayTelemetry telemetry;
     std::thread supervisor_thread;
 
@@ -382,6 +451,126 @@ struct AppState {
     }
 };
 
+ResolvedDacTarget resolve_target_dac(
+    const echoa::TrayConfig& cfg,
+    const std::vector<echoa::Uac2DeviceRecord>& live)
+{
+    ResolvedDacTarget target;
+
+    auto profile_lookup = [&](uint16_t vid, uint16_t pid, int16_t mi) -> const echoa::DacProfile* {
+        for (const auto& p : cfg.profiles) {
+            if (p.vid == vid && p.pid == pid && (p.mi == mi || p.mi < 0 || mi < 0)) {
+                return &p;
+            }
+        }
+        return nullptr;
+    };
+
+    if (cfg.auto_select_dac) {
+        auto is_enabled_live = [&](const echoa::Uac2DeviceRecord& d) -> bool {
+            const auto* p = profile_lookup(d.vid, d.pid, d.mi);
+            return (p == nullptr) ? true : p->enabled;
+        };
+
+        // 1. Prefer previously active DAC if still connected, bound, and enabled
+        if (cfg.vid != 0 && cfg.pid != 0) {
+            for (const auto& d : live) {
+                if (d.vid == cfg.vid && d.pid == cfg.pid &&
+                    d.is_bound_ready() && is_enabled_live(d)) {
+                    target.vid = d.vid;
+                    target.pid = d.pid;
+                    target.mi = d.mi;
+                    target.label = d.display_name();
+                    target.id_info = d.vid_pid_hex() + " " + d.interface_label();
+                    return target;
+                }
+            }
+        }
+
+        // 2. Pick first connected, bound, and enabled UAC2 DAC
+        for (const auto& d : live) {
+            if (d.is_bound_ready() && is_enabled_live(d)) {
+                target.vid = d.vid;
+                target.pid = d.pid;
+                target.mi = d.mi;
+                target.label = d.display_name();
+                target.id_info = d.vid_pid_hex() + " " + d.interface_label();
+                return target;
+            }
+        }
+
+        // 3. Pick any connected & bound UAC2 DAC even if unchecked, if nothing else ready
+        for (const auto& d : live) {
+            if (d.is_bound_ready()) {
+                target.vid = d.vid;
+                target.pid = d.pid;
+                target.mi = d.mi;
+                target.label = d.display_name();
+                target.id_info = d.vid_pid_hex() + " " + d.interface_label();
+                return target;
+            }
+        }
+
+        // 4. Connected UAC2 DAC awaiting libusbK binding (gives accurate waiting message)
+        for (const auto& d : live) {
+            if (is_enabled_live(d)) {
+                target.vid = d.vid;
+                target.pid = d.pid;
+                target.mi = d.mi;
+                target.label = d.display_name();
+                target.id_info = d.vid_pid_hex() + " " + d.interface_label();
+                return target;
+            }
+        }
+
+        // 5. Saved enabled profile fallback
+        for (const auto& p : cfg.profiles) {
+            if (p.enabled && p.vid != 0 && p.pid != 0) {
+                target.vid = p.vid;
+                target.pid = p.pid;
+                target.mi = p.mi;
+                target.label = p.name.empty() ? format_vid_pid_hex(p.vid, p.pid) : p.name;
+                target.id_info = format_vid_pid_hex(p.vid, p.pid) + " " + format_mi_str(p.mi);
+                return target;
+            }
+        }
+    }
+
+    // Explicit DAC selection or direct vid/pid config
+    target.vid = cfg.vid;
+    target.pid = cfg.pid;
+    target.mi = cfg.mi;
+    if (target.vid != 0 && target.pid != 0) {
+        for (const auto& d : live) {
+            if (d.vid == target.vid && d.pid == target.pid &&
+                (target.mi < 0 || d.mi == target.mi || d.mi < 0)) {
+                target.label = d.display_name();
+                if (target.mi < 0) target.mi = d.mi;
+                target.id_info = d.vid_pid_hex() + " " + format_mi_str(target.mi);
+                return target;
+            }
+        }
+        const auto* p = profile_lookup(target.vid, target.pid, target.mi);
+        if (p && !p->name.empty()) {
+            target.label = p->name;
+        } else {
+            target.label = format_vid_pid_hex(target.vid, target.pid);
+        }
+        target.id_info = format_vid_pid_hex(target.vid, target.pid) + " " + format_mi_str(target.mi);
+    }
+    return target;
+}
+
+std::string short_dac_prefix(const std::string& label) {
+    if (label.empty()) {
+        return "DAC";
+    }
+    if (label.size() <= 20) {
+        return label;
+    }
+    return label.substr(0, 17) + "...";
+}
+
 void set_nid_tooltip(NOTIFYICONDATAW& nid, const std::wstring& tip) {
     constexpr size_t kMaxChars = 127;
     const size_t n = std::min(tip.size(), kMaxChars);
@@ -391,33 +580,34 @@ void set_nid_tooltip(NOTIFYICONDATAW& nid, const std::wstring& tip) {
 
 std::wstring build_tooltip(const TrayTelemetry& t) {
     std::ostringstream oss;
+    const std::string prefix = short_dac_prefix(t.dac_label);
     switch (t.visual) {
         case TrayVisualState::Streaming:
         case TrayVisualState::Glitch: {
             uint32_t rate_khz = t.active_rate / 1000U;
-            oss << "Echo-A [" << t.input_label << "] | " << rate_khz << " kHz | "
-                << t.buffer_ms << (t.adaptive_buffer ? "ms(A) | " : " ms | ");
+            oss << prefix << " [" << t.input_label << "] | " << rate_khz << "kHz | "
+                << t.buffer_ms << (t.adaptive_buffer ? "ms(A) | " : "ms | ");
             if (!t.vol_sync) {
                 oss << "Vol Fixed";
             } else if (t.vol_muted) {
-                oss << "Vol MUTE";
+                oss << "MUTE";
             } else {
-                oss << "Vol " << t.vol_pct << "%";
+                oss << t.vol_pct << "%";
             }
             oss << " | " << (t.iso_errors + t.underruns) << " err";
             break;
         }
         case TrayVisualState::Waiting:
-            oss << "Echo-A [" << t.input_label << "] | Waiting for device...";
+            oss << prefix << " [" << t.input_label << "] | " << t.status_text;
             break;
         case TrayVisualState::Paused:
-            oss << "Echo-A [" << t.input_label << "] | Paused";
+            oss << prefix << " [" << t.input_label << "] | Paused";
             break;
         case TrayVisualState::Suspended:
-            oss << "Echo-A [" << t.input_label << "] | Suspended";
+            oss << prefix << " [" << t.input_label << "] | Suspended";
             break;
         case TrayVisualState::Error:
-            oss << "Echo-A [" << t.input_label << "] | " << t.status_text;
+            oss << prefix << " [" << t.input_label << "] | " << t.status_text;
             break;
     }
     return echoa::utf8_to_wide(oss.str());
@@ -471,11 +661,14 @@ void supervisor_main(AppState* app) {
     TrayVisualState last_logged_state = TrayVisualState::Paused;
 
     auto set_idle_telemetry = [&](TrayVisualState vis, const std::string& text,
+                                  const ResolvedDacTarget& dac,
                                   const echoa::TrayConfig& c) {
         {
             std::lock_guard<std::mutex> lock(app->mtx);
             app->telemetry.visual = vis;
             app->telemetry.status_text = text;
+            app->telemetry.dac_label = dac.label;
+            app->telemetry.dac_id_info = dac.id_info;
             app->telemetry.backend_name = "-";
             app->telemetry.input_label = is_hifi_input_name(c.input) ? "Hi-Fi" : "Normal";
             app->telemetry.active_rate = 0;
@@ -517,10 +710,18 @@ void supervisor_main(AppState* app) {
             break;
         }
 
+        std::string disc_err;
+        std::vector<echoa::Uac2DeviceRecord> live_dacs = echoa::discover_uac2_devices(disc_err);
+        {
+            std::lock_guard<std::mutex> lock(app->mtx);
+            app->cached_dacs = live_dacs;
+        }
+        ResolvedDacTarget dac = resolve_target_dac(cfg_snap, live_dacs);
+
         if (is_suspended || is_paused) {
             TrayVisualState vis = is_suspended ? TrayVisualState::Suspended : TrayVisualState::Paused;
             std::string label = is_suspended ? "Suspended (sleep)" : "Paused";
-            set_idle_telemetry(vis, label, cfg_snap);
+            set_idle_telemetry(vis, label, dac, cfg_snap);
             if (last_logged_state != vis) {
                 echoa::append_tray_log(app->log_path, "State -> " + label);
                 last_logged_state = vis;
@@ -534,7 +735,23 @@ void supervisor_main(AppState* app) {
             continue;
         }
 
-        // Resolve target sample rate
+        if (dac.vid == 0 || dac.pid == 0) {
+            const std::string wait_msg = "No DAC configured — Open Configurator";
+            set_idle_telemetry(TrayVisualState::Waiting, wait_msg, dac, cfg_snap);
+            if (last_logged_state != TrayVisualState::Waiting || wait_msg != last_logged_error) {
+                echoa::append_tray_log(app->log_path, "Waiting: no UAC2 DAC detected or configured.");
+                last_logged_state = TrayVisualState::Waiting;
+                last_logged_error = wait_msg;
+            }
+
+            std::unique_lock<std::mutex> lock(app->mtx);
+            app->cv.wait_for(lock, std::chrono::seconds(2), [app, gen_snap]() {
+                return app->quit || app->paused || app->suspended ||
+                       app->device_event || app->config_gen != gen_snap;
+            });
+            continue;
+        }
+
         uint32_t resolved_rate = cfg_snap.rate;
         const std::wstring input_w = echoa::utf8_to_wide(cfg_snap.input);
         if (resolved_rate == 0) {
@@ -550,8 +767,9 @@ void supervisor_main(AppState* app) {
             (usb_buf_ms >= 24) ? 4U : std::max<uint32_t>(2U, cfg_snap.urb_ms);
 
         echoa::IsoStreamConfig iso_cfg;
-        iso_cfg.vid = cfg_snap.vid;
-        iso_cfg.pid = cfg_snap.pid;
+        iso_cfg.vid = dac.vid;
+        iso_cfg.pid = dac.pid;
+        iso_cfg.mi = dac.mi;
         iso_cfg.sample_rate = resolved_rate;
         iso_cfg.buffer_ms = usb_buf_ms;
         iso_cfg.urb_ms = effective_urb_ms;
@@ -571,9 +789,9 @@ void supervisor_main(AppState* app) {
             }
             app->usb_idle_cv.notify_all();
 
-            set_idle_telemetry(TrayVisualState::Waiting, "Waiting for device...", cfg_snap);
+            set_idle_telemetry(TrayVisualState::Waiting, "Waiting for device...", dac, cfg_snap);
             if (last_logged_state != TrayVisualState::Waiting || err != last_logged_error) {
-                echoa::append_tray_log(app->log_path, "Waiting for USB device: " + err);
+                echoa::append_tray_log(app->log_path, "Waiting for USB DAC (" + dac.id_info + "): " + err);
                 last_logged_state = TrayVisualState::Waiting;
                 last_logged_error = err;
             }
@@ -616,7 +834,7 @@ void supervisor_main(AppState* app) {
             app->usb_idle_cv.notify_all();
 
             std::string status = "WASAPI input unavailable";
-            set_idle_telemetry(TrayVisualState::Error, status, cfg_snap);
+            set_idle_telemetry(TrayVisualState::Error, status, dac, cfg_snap);
             if (last_logged_state != TrayVisualState::Error || err != last_logged_error) {
                 echoa::append_tray_log(app->log_path, "WASAPI start failed (" + cfg_snap.input + "): " + err);
                 last_logged_state = TrayVisualState::Error;
@@ -643,7 +861,6 @@ void supervisor_main(AppState* app) {
             }
         }
 
-        // Pre-fill ring to cover initial USB pre-queue + target_fill_frames (bounded 350 ms)
         const size_t prefill_samples =
             (usb_prequeue_frames + static_cast<size_t>(target_fill_frames)) * 2ULL;
         const auto prefill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
@@ -686,7 +903,7 @@ void supervisor_main(AppState* app) {
             }
             app->usb_idle_cv.notify_all();
 
-            set_idle_telemetry(TrayVisualState::Error, "Stream start failed", cfg_snap);
+            set_idle_telemetry(TrayVisualState::Error, "Stream start failed", dac, cfg_snap);
             if (last_logged_state != TrayVisualState::Error || err != last_logged_error) {
                 echoa::append_tray_log(app->log_path, "WinUsbUac2Streamer::start failed: " + err);
                 last_logged_state = TrayVisualState::Error;
@@ -705,7 +922,8 @@ void supervisor_main(AppState* app) {
         const echoa::WasapiStats init_cap_st = capture.stats();
         echoa::append_tray_log(
             app->log_path,
-            "Streaming started: backend=" + backend +
+            "Streaming started: dac=\"" + dac.label + "\" (" + dac.id_info + ")" +
+            " backend=" + backend +
             " rate=" + std::to_string(resolved_rate) + "Hz" +
             (cfg_snap.rate == 0 ? " (Auto)" : "") +
             " cap_rate=" + std::to_string(init_cap_st.sample_rate) + "Hz" +
@@ -793,6 +1011,8 @@ void supervisor_main(AppState* app) {
                 std::lock_guard<std::mutex> lock(app->mtx);
                 app->telemetry.visual = clean_stream ? TrayVisualState::Streaming : TrayVisualState::Glitch;
                 app->telemetry.status_text = clean_stream ? "Streaming" : "Streaming (glitches)";
+                app->telemetry.dac_label = dac.label;
+                app->telemetry.dac_id_info = dac.id_info;
                 app->telemetry.backend_name = backend;
                 app->telemetry.input_label = is_hifi_input_name(cfg_snap.input) ? "Hi-Fi" : "Normal";
                 app->telemetry.active_rate = resolved_rate;
@@ -847,7 +1067,6 @@ void supervisor_main(AppState* app) {
             }
         }
 
-        // Clean teardown order: streamer -> capture -> vol_monitor -> streamer.close
         streamer.stop();
         capture.stop();
         if (vol_sync_active) {
@@ -861,7 +1080,7 @@ void supervisor_main(AppState* app) {
         app->usb_idle_cv.notify_all();
 
         if (need_reconnect_delay) {
-            set_idle_telemetry(TrayVisualState::Waiting, "Reconnecting...", cfg_snap);
+            set_idle_telemetry(TrayVisualState::Waiting, "Reconnecting...", dac, cfg_snap);
             std::unique_lock<std::mutex> lock(app->mtx);
             app->cv.wait_for(lock, std::chrono::seconds(2), [app, gen_snap]() {
                 return app->quit || app->paused || app->suspended ||
@@ -878,15 +1097,62 @@ void append_disabled_info(HMENU menu, const std::string& utf8_text) {
     AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, w.c_str());
 }
 
+std::vector<MenuDacChoice> build_dac_choices(
+    const echoa::TrayConfig& cfg,
+    const std::vector<echoa::Uac2DeviceRecord>& live)
+{
+    std::vector<MenuDacChoice> out;
+    for (const auto& d : live) {
+        MenuDacChoice m;
+        m.name = d.display_name();
+        m.vid = d.vid;
+        m.pid = d.pid;
+        m.mi = d.mi;
+        m.connected = true;
+        m.ready = d.is_bound_ready();
+        out.push_back(std::move(m));
+    }
+    for (const auto& p : cfg.profiles) {
+        if (p.vid == 0 || p.pid == 0) continue;
+        bool seen = false;
+        for (const auto& m : out) {
+            if (m.vid == p.vid && m.pid == p.pid && (m.mi == p.mi || m.mi < 0 || p.mi < 0)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            MenuDacChoice m;
+            m.name = p.name.empty() ? format_vid_pid_hex(p.vid, p.pid) : p.name;
+            m.vid = p.vid;
+            m.pid = p.pid;
+            m.mi = p.mi;
+            m.connected = false;
+            m.ready = false;
+            out.push_back(std::move(m));
+        }
+    }
+    return out;
+}
+
 void show_context_menu(HWND hwnd, AppState& app) {
+    std::string disc_err;
+    std::vector<echoa::Uac2DeviceRecord> live_now = echoa::discover_uac2_devices(disc_err);
+
     TrayTelemetry t;
     echoa::TrayConfig cfg_snap;
     bool is_paused = false;
+    std::vector<MenuDacChoice> choices;
     {
         std::lock_guard<std::mutex> lock(app.mtx);
+        if (!live_now.empty()) {
+            app.cached_dacs = live_now;
+        }
         t = app.telemetry;
         cfg_snap = app.cfg;
         is_paused = app.paused;
+        app.menu_dacs = build_dac_choices(cfg_snap, app.cached_dacs);
+        choices = app.menu_dacs;
     }
 
     HMENU menu = CreatePopupMenu();
@@ -894,9 +1160,10 @@ void show_context_menu(HWND hwnd, AppState& app) {
         return;
     }
 
-    // Disabled telemetry header lines
-    append_disabled_info(menu, "Status: " + t.status_text);
-    append_disabled_info(menu, "Backend: " + t.backend_name);
+    append_disabled_info(
+        menu,
+        "DAC: " + t.dac_label + (t.dac_id_info.empty() ? "" : (" (" + t.dac_id_info + ")")));
+    append_disabled_info(menu, "Status: " + t.status_text + " | Backend: " + t.backend_name);
     {
         const bool is_hifi = is_hifi_input_name(cfg_snap.input);
         append_disabled_info(
@@ -955,7 +1222,38 @@ void show_context_menu(HWND hwnd, AppState& app) {
 
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
-    // Input Cable submenu (Normal VB-Cable vs Hi-Fi Cable)
+    // DAC Device submenu
+    HMENU dac_menu = CreatePopupMenu();
+    if (dac_menu) {
+        AppendMenuW(dac_menu, MF_STRING | (cfg_snap.auto_select_dac ? MF_CHECKED : 0),
+                    IDM_DAC_AUTO, L"Auto-Select Connected DAC");
+        AppendMenuW(dac_menu, MF_SEPARATOR, 0, nullptr);
+        if (choices.empty()) {
+            append_disabled_info(dac_menu, "No UAC2 DACs detected");
+        } else {
+            for (size_t i = 0; i < choices.size() && i < 32; ++i) {
+                const auto& m = choices[i];
+                std::ostringstream item_ss;
+                item_ss << m.name << " [" << format_vid_pid_hex(m.vid, m.pid)
+                        << " " << format_mi_str(m.mi) << "] ";
+                if (m.connected) {
+                    item_ss << (m.ready ? "(Ready)" : "(Bind libusbK)");
+                } else {
+                    item_ss << "(Offline)";
+                }
+                const bool checked = !cfg_snap.auto_select_dac &&
+                                     cfg_snap.vid == m.vid && cfg_snap.pid == m.pid;
+                std::wstring witem = echoa::utf8_to_wide(item_ss.str());
+                AppendMenuW(dac_menu, MF_STRING | (checked ? MF_CHECKED : 0),
+                            IDM_DAC_ITEM_BASE + static_cast<UINT>(i), witem.c_str());
+            }
+        }
+        AppendMenuW(dac_menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(dac_menu, MF_STRING, IDM_OPEN_CONFIGURATOR, L"Open DAC Configurator...");
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(dac_menu), L"DAC Device");
+    }
+
+    // Input Cable submenu
     {
         bool has_normal_cable = false;
         bool has_hifi_cable = false;
@@ -1055,7 +1353,49 @@ void handle_menu_command(HWND hwnd, AppState& app, UINT cmd) {
         app.cv.notify_all();
     };
 
+    if (cmd >= IDM_DAC_ITEM_BASE && cmd < IDM_DAC_ITEM_BASE + 64) {
+        const size_t idx = static_cast<size_t>(cmd - IDM_DAC_ITEM_BASE);
+        MenuDacChoice picked;
+        bool valid = false;
+        {
+            std::lock_guard<std::mutex> lock(app.mtx);
+            if (idx < app.menu_dacs.size()) {
+                picked = app.menu_dacs[idx];
+                valid = true;
+            }
+        }
+        if (valid) {
+            update_cfg([&](echoa::TrayConfig& c) {
+                c.auto_select_dac = false;
+                c.vid = picked.vid;
+                c.pid = picked.pid;
+                c.mi = picked.mi;
+            });
+            echoa::append_tray_log(
+                app.log_path,
+                "Config updated: manual DAC -> " + picked.name + " (" +
+                format_vid_pid_hex(picked.vid, picked.pid) + " " + format_mi_str(picked.mi) + ")");
+        }
+        return;
+    }
+
     switch (cmd) {
+        case IDM_DAC_AUTO:
+            update_cfg([](echoa::TrayConfig& c) { c.auto_select_dac = true; });
+            echoa::append_tray_log(app.log_path, "Config updated: DAC Auto-Select enabled.");
+            break;
+        case IDM_OPEN_CONFIGURATOR: {
+            const std::wstring cfg_exe = get_exe_dir() + L"\\antipop_dac_configurator.exe";
+            if (GetFileAttributesW(cfg_exe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+                MessageBoxW(hwnd,
+                            L"antipop_dac_configurator.exe was not found in the application folder.",
+                            L"Anti-Pop Adaptive DAC Tray", MB_ICONWARNING | MB_OK);
+            } else {
+                ShellExecuteW(hwnd, L"open", cfg_exe.c_str(), nullptr,
+                              get_exe_dir().c_str(), SW_SHOWNORMAL);
+            }
+            break;
+        }
         case IDM_RATE_AUTO:
             update_cfg([](echoa::TrayConfig& c) { c.rate = 0; });
             echoa::append_tray_log(app.log_path, "Config updated: rate=0 (Auto)");
@@ -1130,7 +1470,7 @@ void handle_menu_command(HWND hwnd, AppState& app, UINT cmd) {
             if (!echoa::set_startup_enabled(target_enable, exe_path, reg_err)) {
                 echoa::append_tray_log(app.log_path, "Start with Windows failed: " + reg_err);
                 std::wstring msg = echoa::utf8_to_wide("Failed to update Start with Windows setting:\n" + reg_err);
-                MessageBoxW(hwnd, msg.c_str(), L"Echo-A UAC2 Tray", MB_ICONERROR | MB_OK);
+                MessageBoxW(hwnd, msg.c_str(), L"Anti-Pop Adaptive DAC Tray", MB_ICONERROR | MB_OK);
             } else {
                 echoa::append_tray_log(
                     app.log_path,
@@ -1140,7 +1480,7 @@ void handle_menu_command(HWND hwnd, AppState& app, UINT cmd) {
         }
         case IDM_OPEN_LOG: {
             if (GetFileAttributesW(app.log_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                echoa::append_tray_log(app.log_path, "Echo-A UAC2 Tray log opened.");
+                echoa::append_tray_log(app.log_path, "Anti-Pop Adaptive DAC Tray log opened.");
             }
             ShellExecuteW(hwnd, L"open", app.log_path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             break;
@@ -1171,6 +1511,34 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         echoa::append_tray_log(app->log_path, "TaskbarCreated received; re-adding tray icon.");
         update_tray_icon(*app, true);
         return 0;
+    }
+
+    if (app->msg_reload_config != 0 && msg == app->msg_reload_config) {
+        echoa::TrayConfig loaded;
+        if (echoa::load_tray_config(app->config_path, loaded)) {
+            {
+                std::lock_guard<std::mutex> lock(app->mtx);
+                app->cfg = std::move(loaded);
+                app->paused = false;
+                ++app->config_gen;
+                app->device_event = true;
+            }
+            app->cv.notify_all();
+            echoa::append_tray_log(app->log_path, "Reloaded config from Configurator IPC.");
+        }
+        return 1;
+    }
+
+    if (app->msg_release_usb != 0 && msg == app->msg_release_usb) {
+        echoa::append_tray_log(app->log_path, "USB release requested by Configurator; pausing stream.");
+        {
+            std::lock_guard<std::mutex> lock(app->mtx);
+            app->paused = true;
+            ++app->config_gen;
+        }
+        app->cv.notify_all();
+        app->wait_usb_idle(2500);
+        return 1;
     }
 
     switch (msg) {
@@ -1250,19 +1618,20 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
 }
 
 int run_self_test() {
-    // 1. Config load/save round-trip in temp path
     wchar_t tmp_dir[MAX_PATH]{};
     DWORD tmp_len = GetTempPathW(MAX_PATH, tmp_dir);
     if (tmp_len == 0 || tmp_len >= MAX_PATH) {
         return 1;
     }
     const std::wstring tmp_cfg =
-        std::wstring(tmp_dir) + L"echoa_tray_selftest_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
+        std::wstring(tmp_dir) + L"antipop_tray_selftest_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
     DeleteFileW(tmp_cfg.c_str());
 
     echoa::TrayConfig out_cfg;
     out_cfg.vid = 0x3302;
     out_cfg.pid = 0x12C5;
+    out_cfg.mi = 0;
+    out_cfg.auto_select_dac = true;
     out_cfg.rate = 96000;
     out_cfg.buffer_ms = 24;
     out_cfg.urb_ms = 2;
@@ -1281,13 +1650,12 @@ int run_self_test() {
     }
     DeleteFileW(tmp_cfg.c_str());
 
-    if (in_cfg.vid != out_cfg.vid || in_cfg.pid != out_cfg.pid ||
+    if (in_cfg.vid != out_cfg.vid || in_cfg.pid != out_cfg.pid || in_cfg.mi != out_cfg.mi ||
         in_cfg.rate != out_cfg.rate || in_cfg.buffer_ms != out_cfg.buffer_ms ||
         in_cfg.volume_sync != out_cfg.volume_sync || in_cfg.input != out_cfg.input) {
         return 1;
     }
 
-    // 2. Programmatic 16x16 & 32x32 icon creation + GetIconInfo + DestroyIcon
     StatusIconSet icons;
     if (!icons.create()) {
         return 1;
@@ -1315,10 +1683,8 @@ int run_self_test() {
     }
     icons.destroy();
 
-    // 3. Read-only registry startup check
     (void)echoa::is_startup_enabled();
 
-    // 4. Single-instance mutex check
     HANDLE test_mutex = CreateMutexW(nullptr, FALSE, kMutexName);
     if (!test_mutex) {
         return 1;
@@ -1366,10 +1732,15 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPSTR /*lpC
     AppState app;
     app.config_path = echoa::get_default_config_path();
     app.log_path = echoa::get_default_log_path();
+    app.msg_reload_config = RegisterWindowMessageW(L"AntiPopDacReloadConfig");
+    app.msg_release_usb = RegisterWindowMessageW(L"AntiPopDacReleaseUsb");
 
+    const bool migrated = echoa::migrate_legacy_config_if_needed(
+        app.config_path, echoa::get_legacy_config_path());
     if (!echoa::load_tray_config(app.config_path, app.cfg)) {
         echoa::save_tray_config(app.config_path, app.cfg);
     }
+    migrate_legacy_startup_entry_if_present(get_current_exe_path());
 
     if (!app.icons.create()) {
         echoa::append_tray_log(app.log_path, "Fatal: failed to create status icons.");
@@ -1377,7 +1748,10 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPSTR /*lpC
         return 1;
     }
 
-    echoa::append_tray_log(app.log_path, "Echo-A UAC2 Tray starting.");
+    echoa::append_tray_log(app.log_path, "Anti-Pop Adaptive DAC Tray starting.");
+    if (migrated) {
+        echoa::append_tray_log(app.log_path, "Migrated legacy EchoAUac2 config to %LOCALAPPDATA%\\AntiPopDac.");
+    }
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(WNDCLASSEXW);
@@ -1396,7 +1770,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPSTR /*lpC
     HWND hwnd = CreateWindowExW(
         0,
         kWindowClassName,
-        L"Echo-A UAC2 Tray",
+        L"Anti-Pop Adaptive DAC Tray",
         WS_OVERLAPPEDWINDOW,
         0, 0, 0, 0,
         nullptr,
@@ -1425,7 +1799,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPSTR /*lpC
     }
     app.icons.destroy();
     UnregisterClassW(kWindowClassName, hInstance);
-    echoa::append_tray_log(app.log_path, "Echo-A UAC2 Tray exited cleanly.");
+    echoa::append_tray_log(app.log_path, "Anti-Pop Adaptive DAC Tray exited cleanly.");
     CloseHandle(single_mutex);
     return static_cast<int>(msg.wParam);
 }

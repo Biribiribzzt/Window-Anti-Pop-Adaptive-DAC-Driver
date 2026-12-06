@@ -3,6 +3,7 @@
 #endif
 #include <windows.h>
 
+#include "cable_health.hpp"
 #include "drift_resampler.hpp"
 #include "spsc_ring.hpp"
 #include "uac2_descriptors.hpp"
@@ -93,6 +94,23 @@ bool parse_u32(const std::string& text, uint32_t& out) {
     return true;
 }
 
+bool parse_mi(const std::string& text, int16_t& out) {
+    if (text.empty()) {
+        return false;
+    }
+    if (text == "-1" || text == "auto") {
+        out = -1;
+        return true;
+    }
+    char* end = nullptr;
+    long val = std::strtol(text.c_str(), &end, 0);
+    if (end == text.c_str() || *end != '\0' || val < 0 || val > 255) {
+        return false;
+    }
+    out = static_cast<int16_t>(val);
+    return true;
+}
+
 bool parse_double(const std::string& text, double& out) {
     if (text.empty()) {
         return false;
@@ -124,20 +142,23 @@ std::string format_hex4(uint16_t v) {
 
 void print_usage(const char* prog) {
     std::cout
-        << "Moondrop Echo-A User-Mode UAC2 Driver (Path A / WinUSB)\n"
+        << "Window Anti-Pop Adaptive DAC Driver CLI (Universal UAC2 / libusbK & WinUSB)\n"
         << "Usage:\n"
         << "  " << prog << " --help\n"
-        << "  " << prog << " --inspect [--vid 3302] [--pid 12C5]\n"
-        << "  " << prog << " --test-tone [--vid 3302] [--pid 12C5] [--rate 48000] [--buffer-ms 16] [--urb-ms 2] [--freq 440] [--gain-db -12]\n"
-        << "  " << prog << " --run [--input \"CABLE Output\"] [--vid 3302] [--pid 12C5] [--rate 48000] [--buffer-ms 16] [--urb-ms 2] [--volume-db 0] [--adaptive] [--no-volume-sync]\n\n"
+        << "  " << prog << " --list-dacs\n"
+        << "  " << prog << " --inspect [--vid XXXX --pid YYYY]\n"
+        << "  " << prog << " --test-tone [--vid XXXX --pid YYYY] [--mi -1] [--rate 48000] [--buffer-ms 16] [--urb-ms 2] [--freq 440] [--gain-db -12]\n"
+        << "  " << prog << " --run [--input \"CABLE Output\"] [--vid XXXX --pid YYYY] [--mi -1] [--rate 48000] [--buffer-ms 16] [--urb-ms 2] [--volume-db 0] [--adaptive] [--no-volume-sync]\n\n"
         << "Modes:\n"
         << "  --help            Show this usage text.\n"
-        << "  --inspect         Inspect USB UAC2 descriptors (even on usbaudio2.sys) and list WASAPI endpoints.\n"
+        << "  --list-dacs       Auto-discover all connected UAC2 USB DACs, their interface & current driver.\n"
+        << "  --inspect         Inspect USB UAC2 descriptors, WASAPI endpoints, and VB-Cable health.\n"
         << "  --test-tone       Stream a phase-continuous stereo sine wave directly over libusbK/WinUSB.\n"
-        << "  --run             Capture from WASAPI (e.g. VB-Cable) and stream via PI drift-resampler to libusbK/WinUSB.\n\n"
+        << "  --run             Capture from WASAPI (e.g. VB-Cable) and stream via PI drift-resampler.\n\n"
         << "Options:\n"
-        << "  --vid <hex>       USB Vendor ID (default: 3302).\n"
-        << "  --pid <hex>       USB Product ID (default: 12C5).\n"
+        << "  --vid <hex>       USB Vendor ID (default: auto-pick first bound UAC2 DAC if omitted).\n"
+        << "  --pid <hex>       USB Product ID (default: auto-pick first bound UAC2 DAC if omitted).\n"
+        << "  --mi <int>        USB composite interface index (-1 = auto, 0 = MI_00, etc.).\n"
         << "  --rate <hz>       Target sample rate in Hz (default: 48000).\n"
         << "  --buffer-ms <ms>  Target ring / ISO pipeline buffer in ms (default: 16).\n"
         << "  --urb-ms <ms>     Per-URB duration in ms (default: 2).\n"
@@ -152,6 +173,7 @@ void print_usage(const char* prog) {
 enum class RunMode {
     None,
     Help,
+    ListDacs,
     Inspect,
     TestTone,
     Run
@@ -159,8 +181,10 @@ enum class RunMode {
 
 struct CliOptions {
     RunMode mode = RunMode::None;
-    uint16_t vid = 0x3302;
-    uint16_t pid = 0x12C5;
+    uint16_t vid = 0;
+    uint16_t pid = 0;
+    int16_t mi = -1;
+    bool explicit_vid_pid = false;
     uint32_t rate = 48000;
     uint32_t buffer_ms = 16;
     uint32_t urb_ms = 2;
@@ -196,12 +220,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         return true;
     };
 
+    bool got_vid = false;
+    bool got_pid = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         std::string val;
 
         if (arg == "--help" || arg == "-h") {
             if (!set_mode(RunMode::Help)) return false;
+        } else if (arg == "--list-dacs") {
+            if (!set_mode(RunMode::ListDacs)) return false;
         } else if (arg == "--inspect") {
             if (!set_mode(RunMode::Inspect)) return false;
         } else if (arg == "--test-tone") {
@@ -213,9 +241,16 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
                 if (err.empty()) err = "Invalid hex value for --vid: " + val;
                 return false;
             }
+            got_vid = true;
         } else if (arg == "--pid") {
             if (!need_value(i, arg, val) || !parse_hex_u16(val, opts.pid)) {
                 if (err.empty()) err = "Invalid hex value for --pid: " + val;
+                return false;
+            }
+            got_pid = true;
+        } else if (arg == "--mi") {
+            if (!need_value(i, arg, val) || !parse_mi(val, opts.mi)) {
+                if (err.empty()) err = "Invalid value for --mi: " + val;
                 return false;
             }
         } else if (arg == "--rate") {
@@ -262,49 +297,142 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
         }
     }
 
+    if (got_vid != got_pid) {
+        err = "Specify both --vid and --pid together, or omit both to auto-discover connected UAC2 DACs.";
+        return false;
+    }
+    opts.explicit_vid_pid = (got_vid && got_pid);
+
     if (opts.mode == RunMode::None) {
-        err = "No mode specified. Use --help, --inspect, --test-tone, or --run.";
+        err = "No mode specified. Use --help, --list-dacs, --inspect, --test-tone, or --run.";
         return false;
     }
 
     return true;
 }
 
-int run_inspect(const CliOptions& opts) {
-    std::cout << "=== USB UAC2 Descriptor Inspection (VID_" << format_hex4(opts.vid)
-              << "&PID_" << format_hex4(opts.pid) << ") ===\n";
-
-    std::vector<uint8_t> raw_cfg;
-    echoa::Uac2Topology topo;
+void resolve_target_dac_if_auto(CliOptions& opts) {
+    if (opts.explicit_vid_pid) {
+        return;
+    }
     std::string err;
-
-    if (echoa::inspect_usb_device_descriptors(opts.vid, opts.pid, raw_cfg, topo, err)) {
-        std::cout << "Status: USB device found (" << raw_cfg.size() << " bytes configuration descriptor)\n";
-        std::string summary = topo.summary();
-        if (!summary.empty()) {
-            std::cout << summary << "\n";
+    auto devs = echoa::discover_uac2_devices(err);
+    for (const auto& d : devs) {
+        if (d.is_bound_ready()) {
+            opts.vid = d.vid;
+            opts.pid = d.pid;
+            if (opts.mi < 0) opts.mi = d.mi;
+            return;
         }
-        if (!topo.playback_alts.empty()) {
-            std::cout << "Parsed Playback Alt Settings (" << topo.playback_alts.size() << "):\n";
-            for (const auto& alt : topo.playback_alts) {
-                std::cout << "  - IF=" << static_cast<int>(alt.interface_num)
-                          << " Alt=" << static_cast<int>(alt.alt_setting)
-                          << " EpOut=0x" << std::hex << std::setw(2) << std::setfill('0')
-                          << static_cast<int>(alt.ep_out_addr) << std::dec
-                          << " MaxPkt=" << alt.max_packet_size
-                          << " bInterval=" << static_cast<int>(alt.b_interval)
-                          << " Sync=" << sync_type_name(alt.sync_type)
-                          << " EpFb=0x" << std::hex << std::setw(2) << std::setfill('0')
-                          << static_cast<int>(alt.ep_fb_addr) << std::dec
-                          << " " << static_cast<int>(alt.bit_resolution) << "-bit/"
-                          << static_cast<int>(alt.subslot_size) << "B "
-                          << static_cast<int>(alt.channels) << "ch\n";
-            }
+    }
+    if (!devs.empty()) {
+        opts.vid = devs.front().vid;
+        opts.pid = devs.front().pid;
+        if (opts.mi < 0) opts.mi = devs.front().mi;
+        return;
+    }
+    opts.vid = 0x3302;
+    opts.pid = 0x12C5;
+}
+
+void print_topology_detail(const echoa::Uac2Topology& topo) {
+    std::string summary = topo.summary();
+    if (!summary.empty()) {
+        std::cout << summary << "\n";
+    }
+    if (!topo.playback_alts.empty()) {
+        std::cout << "Parsed Playback Alt Settings (" << topo.playback_alts.size() << "):\n";
+        for (const auto& alt : topo.playback_alts) {
+            std::cout << "  - IF=" << static_cast<int>(alt.interface_num)
+                      << " Alt=" << static_cast<int>(alt.alt_setting)
+                      << " EpOut=0x" << std::hex << std::setw(2) << std::setfill('0')
+                      << static_cast<int>(alt.ep_out_addr) << std::dec
+                      << " MaxPkt=" << alt.max_packet_size
+                      << " bInterval=" << static_cast<int>(alt.b_interval)
+                      << " Sync=" << sync_type_name(alt.sync_type)
+                      << " EpFb=0x" << std::hex << std::setw(2) << std::setfill('0')
+                      << static_cast<int>(alt.ep_fb_addr) << std::dec
+                      << " " << static_cast<int>(alt.bit_resolution) << "-bit/"
+                      << static_cast<int>(alt.subslot_size) << "B "
+                      << static_cast<int>(alt.channels) << "ch\n";
+        }
+    }
+}
+
+int run_list_dacs() {
+    std::string err;
+    auto devs = echoa::discover_uac2_devices(err);
+    std::cout << "=== Discovered USB Audio Class 2.0 (UAC2) DACs ===\n";
+    if (!err.empty()) {
+        std::cerr << "[warn] " << err << "\n";
+    }
+    if (devs.empty()) {
+        std::cout << "No UAC2 playback DACs found. Plug in your DAC via USB and re-run.\n";
+        return 0;
+    }
+    for (size_t i = 0; i < devs.size(); ++i) {
+        const auto& d = devs[i];
+        std::string sync = "Unknown";
+        if (!d.topology.playback_alts.empty()) {
+            sync = sync_type_name(d.topology.playback_alts.front().sync_type);
+        }
+        std::cout << "[" << i << "] " << d.display_name()
+                  << " | VID:PID=" << d.vid_pid_hex()
+                  << " | Interface=" << d.interface_label()
+                  << " | Service=" << (d.current_service.empty() ? "none" : d.current_service)
+                  << " | Sync=" << sync
+                  << " | Ready=" << (d.is_bound_ready() ? "yes" : "no (bind libusbK)")
+                  << "\n";
+        if (!d.instance_id.empty()) {
+            std::cout << "    InstanceId=" << d.instance_id
+                      << (d.driver_inf.empty() ? "" : (" INF=" + d.driver_inf)) << "\n";
+        }
+    }
+    return 0;
+}
+
+int run_inspect(const CliOptions& opts) {
+    if (opts.explicit_vid_pid) {
+        std::cout << "=== USB UAC2 Descriptor Inspection (VID_" << format_hex4(opts.vid)
+                  << "&PID_" << format_hex4(opts.pid) << ") ===\n";
+
+        std::vector<uint8_t> raw_cfg;
+        echoa::Uac2Topology topo;
+        std::string err;
+
+        if (echoa::inspect_usb_device_descriptors(opts.vid, opts.pid, raw_cfg, topo, err)) {
+            std::cout << "Status: USB device found (" << raw_cfg.size() << " bytes configuration descriptor)\n";
+            print_topology_detail(topo);
+        } else {
+            std::cout << "Status: Unavailable (" << (err.empty() ? "device not found" : err) << ")\n";
         }
     } else {
-        std::cout << "Status: Unavailable (" << (err.empty() ? "device not found" : err) << ")\n"
-                  << "Note: If Echo-A is unplugged, plug it in and re-run --inspect.\n"
-                  << "      If it is plugged in on usbaudio2.sys or WinUSB, verify VID/PID or run scripts/setup_winusb.ps1.\n";
+        std::string disc_err;
+        auto devs = echoa::discover_uac2_devices(disc_err);
+        std::cout << "=== Discovered USB UAC2 Devices (" << devs.size() << ") ===\n";
+        if (!disc_err.empty()) {
+            std::cout << "[warn] " << disc_err << "\n";
+        }
+        if (devs.empty()) {
+            std::cout << "No UAC2 playback DACs found. Plug in your DAC and re-run --inspect.\n";
+        } else {
+            for (size_t i = 0; i < devs.size(); ++i) {
+                const auto& d = devs[i];
+                std::cout << "\n[" << i << "] " << d.display_name()
+                          << " (" << d.vid_pid_hex() << ", " << d.interface_label()
+                          << ", service=" << (d.current_service.empty() ? "none" : d.current_service) << ")\n";
+                print_topology_detail(d.topology);
+            }
+        }
+    }
+
+    std::cout << "\n=== Virtual Audio Cable Health ===\n";
+    auto health = echoa::inspect_virtual_cables();
+    std::cout << "Default Playback: " << (health.default_playback_name.empty() ? "(Unknown)" : health.default_playback_name) << "\n"
+              << "Normal VB-Cable : " << health.normal_cable.detail << "\n"
+              << "Hi-Fi Cable     : " << health.hifi_cable.detail << "\n";
+    for (const auto& w : health.warnings) {
+        std::cout << "  [Action] " << w << "\n";
     }
 
     std::cout << "\n=== WASAPI Audio Endpoints ===\n";
@@ -314,15 +442,10 @@ int run_inspect(const CliOptions& opts) {
         return 0;
     }
 
-    bool found_cable = false;
     std::cout << "Capture Endpoints:\n";
     for (const auto& d : devices) {
         if (!d.is_capture) continue;
-        std::string name_utf8 = wide_to_utf8(d.name);
-        if (name_utf8.find("CABLE Output") != std::string::npos) {
-            found_cable = true;
-        }
-        std::cout << "  [Capture] " << name_utf8 << "\n";
+        std::cout << "  [Capture] " << wide_to_utf8(d.name) << "\n";
     }
 
     std::cout << "Render Endpoints:\n";
@@ -331,18 +454,16 @@ int run_inspect(const CliOptions& opts) {
         std::cout << "  [Render]  " << wide_to_utf8(d.name) << "\n";
     }
 
-    if (!found_cable) {
-        std::cout << "\nTip: VB-Audio Virtual Cable (\"CABLE Output\") was not detected among capture endpoints.\n"
-                  << "     Install VB-CABLE and set \"CABLE Input\" as default playback before using --run.\n";
-    }
-
     return 0;
 }
 
-int run_test_tone(const CliOptions& opts) {
+int run_test_tone(CliOptions opts) {
+    resolve_target_dac_if_auto(opts);
+
     echoa::IsoStreamConfig cfg;
     cfg.vid = opts.vid;
     cfg.pid = opts.pid;
+    cfg.mi = opts.mi;
     cfg.sample_rate = opts.rate;
     cfg.buffer_ms = opts.buffer_ms;
     cfg.urb_ms = opts.urb_ms;
@@ -351,9 +472,9 @@ int run_test_tone(const CliOptions& opts) {
     echoa::WinUsbUac2Streamer streamer;
     std::string err;
     if (!streamer.open(cfg, err)) {
-        std::cerr << "[error] Failed to open WinUSB UAC2 device (VID_" << format_hex4(opts.vid)
+        std::cerr << "[error] Failed to open UAC2 device (VID_" << format_hex4(opts.vid)
                   << "&PID_" << format_hex4(opts.pid) << "): " << err << "\n"
-                  << "Hint: Run scripts\\setup_winusb.ps1 and bind libusbK (v3.1.0.0) to MI_00 ONLY via Zadig.\n";
+                  << "Hint: Open Anti-Pop DAC Configurator (antipop_dac_configurator.exe) to bind libusbK.\n";
         return 1;
     }
 
@@ -420,7 +541,9 @@ int run_test_tone(const CliOptions& opts) {
     return 0;
 }
 
-int run_bridge(const CliOptions& opts) {
+int run_bridge(CliOptions opts) {
+    resolve_target_dac_if_auto(opts);
+
     echoa::AdaptiveBufferController adaptive_ctrl;
     uint32_t active_target_ms = opts.adaptive ? adaptive_ctrl.current_ms() : opts.buffer_ms;
     const uint32_t usb_buf_ms = opts.adaptive ? 24U : opts.buffer_ms;
@@ -429,6 +552,7 @@ int run_bridge(const CliOptions& opts) {
     echoa::IsoStreamConfig iso_cfg;
     iso_cfg.vid = opts.vid;
     iso_cfg.pid = opts.pid;
+    iso_cfg.mi = opts.mi;
     iso_cfg.sample_rate = opts.rate;
     iso_cfg.buffer_ms = usb_buf_ms;
     iso_cfg.urb_ms = effective_urb_ms;
@@ -437,9 +561,9 @@ int run_bridge(const CliOptions& opts) {
     echoa::WinUsbUac2Streamer streamer;
     std::string err;
     if (!streamer.open(iso_cfg, err)) {
-        std::cerr << "[error] Failed to open WinUSB UAC2 device (VID_" << format_hex4(opts.vid)
+        std::cerr << "[error] Failed to open UAC2 device (VID_" << format_hex4(opts.vid)
                   << "&PID_" << format_hex4(opts.pid) << "): " << err << "\n"
-                  << "Hint: Run scripts\\setup_winusb.ps1 and bind libusbK (v3.1.0.0) to MI_00 ONLY via Zadig.\n";
+                  << "Hint: Open Anti-Pop DAC Configurator (antipop_dac_configurator.exe) to bind libusbK.\n";
         return 1;
     }
 
@@ -450,7 +574,6 @@ int run_bridge(const CliOptions& opts) {
         opts.adaptive ? std::max<uint32_t>(opts.buffer_ms, adaptive_ctrl.max_ms()) : opts.buffer_ms;
     const double max_fill_frames = static_cast<double>(max_ring_ms) * static_cast<double>(opts.rate) / 1000.0;
 
-    // Target stereo frames for the active buffer_ms, and ring capacity >= 4x max_fill_frames + prequeue.
     const double target_fill_frames = static_cast<double>(active_target_ms) * static_cast<double>(opts.rate) / 1000.0;
     const size_t min_ring_samples = std::max<size_t>(
         4096,
@@ -500,7 +623,6 @@ int run_bridge(const CliOptions& opts) {
     g_running.store(true, std::memory_order_release);
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
-    // Pre-fill ring to cover initial USB pre-queue + target_fill_frames (bounded wait) before starting ISO stream.
     const size_t prefill_samples = (usb_prequeue_frames + static_cast<size_t>(target_fill_frames)) * 2ULL;
     auto prefill_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(350);
     while (g_running.load(std::memory_order_acquire) &&
@@ -622,6 +744,8 @@ int main(int argc, char** argv) {
         case RunMode::Help:
             print_usage(argv[0]);
             return 0;
+        case RunMode::ListDacs:
+            return run_list_dacs();
         case RunMode::Inspect:
             return run_inspect(opts);
         case RunMode::TestTone:

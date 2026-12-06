@@ -14,6 +14,7 @@ namespace echoa {
 struct IsoStreamConfig {
     uint16_t vid = 0x3302;
     uint16_t pid = 0x12C5;
+    int16_t mi = -1; // -1 = auto-detect any bound MI_xx or non-composite interface; >= 0 = strict MI_XX
     uint32_t sample_rate = 48000;
     uint32_t buffer_ms = 16;
     uint32_t urb_ms = 2;
