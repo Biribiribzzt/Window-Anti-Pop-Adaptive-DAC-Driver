@@ -485,6 +485,67 @@ bool test_adaptive_buffer_and_seamless_target() {
     return true;
 }
 
+bool test_drift_resampler_384k_bursty_wasapi() {
+    constexpr uint32_t kRate = 384000;
+    constexpr size_t kOutBlockFrames = 384;     // 1 ms USB microframe service block
+    constexpr size_t kBurstFrames = 3840;       // 10 ms shared-mode WASAPI capture burst
+    constexpr size_t kTargetFrames = 11520;     // 30 ms target fill
+
+    echoa::SpscRing<float> ring(65536 * 2);  // stereo float samples
+    echoa::ResamplerConfig cfg{};
+    cfg.sample_rate = static_cast<double>(kRate);
+    cfg.target_fill_frames = static_cast<double>(kTargetFrames);
+    cfg.max_trim_ppm = 500.0;
+
+    echoa::DriftResampler resampler(cfg);
+
+    // Prefill to target_fill_frames so startup begins centered while 10 ms bursts arrive every 10 ms.
+    const size_t prefill_frames = kTargetFrames;
+    std::vector<float> prefill(prefill_frames * 2, 0.0f);
+    for (size_t f = 0; f < prefill_frames; ++f) {
+        const float v = std::sin(2.0f * 3.14159265f * 1000.0f * static_cast<float>(f) / static_cast<float>(kRate));
+        prefill[2 * f] = v;
+        prefill[2 * f + 1] = -v;
+    }
+    EXPECT(ring.push(prefill.data(), prefill.size()) == prefill.size());
+
+    std::vector<float> burst(kBurstFrames * 2, 0.0f);
+    std::vector<float> out_blk(kOutBlockFrames * 2, 0.0f);
+
+    double max_abs_ppm = 0.0;
+    double steady_max_abs_ppm = 0.0;
+    int max_ms = -1;
+    uint64_t sample_idx = prefill_frames;
+    for (int ms = 0; ms < 25000; ++ms) {
+        if ((ms % 10) == 5) {
+            for (size_t f = 0; f < kBurstFrames; ++f) {
+                const float v = std::sin(2.0f * 3.14159265f * 1000.0f *
+                                         static_cast<float>(sample_idx++) / static_cast<float>(kRate));
+                burst[2 * f] = v;
+                burst[2 * f + 1] = -v;
+            }
+            EXPECT(ring.push(burst.data(), burst.size()) == burst.size());
+        }
+        EXPECT(resampler.process(ring, out_blk.data(), kOutBlockFrames) == kOutBlockFrames);
+        const double abs_ppm = std::fabs(resampler.current_ppm());
+        if (abs_ppm > max_abs_ppm) {
+            max_abs_ppm = abs_ppm;
+            max_ms = ms;
+        }
+        if (ms >= 20000) {
+            steady_max_abs_ppm = std::max(steady_max_abs_ppm, abs_ppm);
+        }
+    }
+
+    std::cout << "[INFO] 384 kHz burst test: max_abs_ppm=" << max_abs_ppm
+              << " (at ms=" << max_ms << "), steady_20s_to_25s_max=" << steady_max_abs_ppm << "\n";
+    EXPECT(resampler.underruns() == 0);
+    EXPECT(ring.overrun_count() == 0);
+    EXPECT(max_abs_ppm < 450.0);         // Never bangs +/-500 ppm rails even during startup sawtooth transient
+    EXPECT(steady_max_abs_ppm < 40.0);   // Settles to calm <40 ppm despite continuous 10 ms bursts at 384 kHz
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -492,6 +553,7 @@ int main() {
 
     if (!test_spsc_ring()) return 1;
     if (!test_drift_resampler()) return 1;
+    if (!test_drift_resampler_384k_bursty_wasapi()) return 1;
     if (!test_pack_pcm()) return 1;
     if (!test_wasapi_list_devices()) return 1;
     if (!test_windows_volume_monitor()) return 1;

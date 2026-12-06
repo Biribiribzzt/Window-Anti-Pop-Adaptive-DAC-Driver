@@ -622,7 +622,7 @@ void WasapiCapture::capture_thread_main(std::wstring device_substr,
     auto* active_fmt = reinterpret_cast<WAVEFORMATEX*>(active_fmt_buf.data());
 
     DWORD base_flags = is_loopback ? AUDCLNT_STREAMFLAGS_LOOPBACK : AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-    const REFERENCE_TIME buffer_duration_100ns = 200000;  // 20 ms
+    const REFERENCE_TIME buffer_duration_100ns = 500000;  // 50 ms capture cushion (zero latency under event-driven mode)
 
     bool initialized = false;
     if (active_fmt->nSamplesPerSec != target_rate) {

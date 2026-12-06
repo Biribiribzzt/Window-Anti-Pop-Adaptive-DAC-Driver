@@ -23,6 +23,9 @@ struct CablePairStatus {
     bool capture_active = false;
     bool is_default_playback = false;
     bool rate_mismatch = false;
+    uint32_t fifo_samples = 0;  // VB-Cable / Hi-Fi Cable driver Max Latency / FIFO samples (0 if unknown)
+    double fifo_ms = 0.0;
+    bool low_fifo_warning = false;
     std::string detail;
 };
 

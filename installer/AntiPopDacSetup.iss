@@ -2,7 +2,7 @@
 ; Builds dist\AntiPopDac-v<MyAppVersion>-win64-Setup.exe from build\ artifacts.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.1.1"
+  #define MyAppVersion "1.1.2"
 #endif
 #define MyAppName "Window Anti-Pop Adaptive DAC"
 #define MyAppPublisher "Biribiribzzt"

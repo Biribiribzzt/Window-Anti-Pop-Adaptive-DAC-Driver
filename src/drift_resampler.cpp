@@ -51,10 +51,14 @@ void DriftResampler::reset(const ResamplerConfig& cfg) {
     integral_ = 0.0;
     phase_ = 0.0;
     primed_ = false;
+    smoothed_fill_frames_ = 0.0;
+    fill_filter_init_ = false;
     std::memset(hist_, 0, sizeof(hist_));
     current_ppm_.store(0.0, std::memory_order_relaxed);
     last_fill_frames_.store(0.0, std::memory_order_relaxed);
     target_fill_frames_.store(std::max(64.0, cfg.target_fill_frames), std::memory_order_release);
+    smoothed_fill_frames_ = 0.0;
+    fill_filter_init_ = false;
     underruns_.store(0, std::memory_order_relaxed);
 }
 
@@ -94,8 +98,21 @@ size_t DriftResampler::process(SpscRing<float>& in_samples,
 
     const double max_trim = std::max(0.0, cfg_.max_trim_ppm) * 1.0e-6;
     const double target_frames = target_fill_frames_.load(std::memory_order_acquire);
-    const double error = fill_frames - target_frames;
     const double sr = (cfg_.sample_rate > 0.0) ? cfg_.sample_rate : 48000.0;
+    const double dt_sec = static_cast<double>(out_frames) / sr;
+    double filtered_fill = fill_frames;
+    if (cfg_.fill_smooth_sec > 0.0) {
+        if (!fill_filter_init_) {
+            smoothed_fill_frames_ = fill_frames;
+            fill_filter_init_ = true;
+        } else {
+            const double alpha = 1.0 - std::exp(-dt_sec / cfg_.fill_smooth_sec);
+            smoothed_fill_frames_ += alpha * (fill_frames - smoothed_fill_frames_);
+        }
+        filtered_fill = smoothed_fill_frames_;
+    }
+    const double rate_scale = 48000.0 / sr;
+    const double error = (filtered_fill - target_frames) * rate_scale;
     const double dt_units = static_cast<double>(out_frames) / (sr * 0.01);
 
     // Candidate PI trim before anti-windup update.

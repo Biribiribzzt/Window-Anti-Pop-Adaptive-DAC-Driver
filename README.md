@@ -28,9 +28,9 @@ Windows Apps ─► VB-Audio Virtual Cable / Hi-Fi Cable ("CABLE Input" -> "CABL
 ## 3-Step Quickstart (Windows Installer / Portable Release)
 
 ### 1. Install or Extract
-- **Windows Setup EXE (Recommended for most users):** Download `AntiPopDac-v1.1.1-win64-Setup.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `C:\Program Files\Window Anti-Pop Adaptive DAC` with bundled `wdi-simple.exe`, Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
-- **Windows Installer MSI:** Download `AntiPopDac-v1.1.1-win64.msi` for native Windows Installer / silent enterprise deployment (`msiexec /i AntiPopDac-v1.1.1-win64.msi /passive`).
-- **Portable ZIP / From Source:** Extract `AntiPopDac-v1.1.1-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
+- **Windows Setup EXE (Recommended for most users):** Download `AntiPopDac-v1.1.2-win64-Setup.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `C:\Program Files\Window Anti-Pop Adaptive DAC` with bundled `wdi-simple.exe`, Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
+- **Windows Installer MSI:** Download `AntiPopDac-v1.1.2-win64.msi` for native Windows Installer / silent enterprise deployment (`msiexec /i AntiPopDac-v1.1.2-win64.msi /passive`).
+- **Portable ZIP / From Source:** Extract `AntiPopDac-v1.1.2-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
 
 ### 2. Configure Your DAC & Virtual Cable in the Configurator
 Launch **Anti-Pop DAC Configurator** (`antipop_dac_configurator.exe`):
@@ -41,7 +41,7 @@ Launch **Anti-Pop DAC Configurator** (`antipop_dac_configurator.exe`):
    - *(If `wdi-simple.exe` isn't bundled in a local source build, the Configurator automatically offers to download & open Zadig with your DAC's exact `VID:PID` and `MI_xx`.)*
 2. **Check the Virtual Audio Cable Health Panel:**
    - Because VB-Audio's license prohibits redistributing VB-Cable binaries inside third-party packages, use the built-in buttons to click **`Download VB-Cable...`** (or Hi-Fi Cable), select your downloaded `.zip`/`.exe` with **`Run Downloaded Installer...`**, or open **`Open Sound Settings (mmsys.cpl)`**.
-   - Make sure both Playback (`CABLE Input`) and Recording (`CABLE Output`) are **Enabled**, set **`CABLE Input`** as your **Windows Default Playback Device**, and verify both sides share the **same sample rate** (e.g., `48000 Hz` or `96000 Hz`).
+   - Make sure both Playback (`CABLE Input`) and Recording (`CABLE Output`) are **Enabled**, set **`CABLE Input`** as your **Windows Default Playback Device**, and verify both sides share the **same sample rate** (e.g., `48000 Hz` or `96000 Hz`). For `192/384 kHz` with **Hi-Fi Cable**, set its Control Panel `Options -> Max Latency` to **`16384+` samples** (followed by a Windows reboot) so the virtual cable FIFO exceeds `30 ms`.
 
 ### 3. Save & Launch Tray
 Click **`Save & Launch Tray`** (optionally check **Start Tray with Windows**).
@@ -50,7 +50,7 @@ Click **`Save & Launch Tray`** (optionally check **Start Tray with Windows**).
 - **Amber icon:** Waiting for DAC / reconnecting, or recovering after a glitch (auto-clears after 5 clean seconds)
 - **Red icon:** Paused or audio input unavailable
 
-Right-click the tray icon for live telemetry (`fill_ms`, `drift_ppm`, `Err`, `Underruns`, volume) and instant switching for:
+Right-click the tray icon for live telemetry (`fill_ms`, `drift_ppm`, `Err`, `Underruns`, `CapGlitch`, `Overruns`, volume) and instant switching for:
 - **DAC Device** (`Auto-Select Connected DAC`, specific DAC switch, `Open DAC Configurator...`)
 - **Input Cable** (`Normal VB-Cable` vs `Hi-Fi Cable`)
 - **Sample Rate** (`Auto (Match Windows)` or fixed `48 / 96 / 192 / 384 kHz`)

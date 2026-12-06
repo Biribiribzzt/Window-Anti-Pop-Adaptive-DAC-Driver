@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cwctype>
+#include <iomanip>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -232,6 +233,11 @@ void finalize_pair_status(CablePairStatus& st) {
 
     st.status = CableStatus::Ready;
     st.rate_mismatch = (st.render_rate_hz > 0 && st.capture_rate_hz > 0 && st.render_rate_hz != st.capture_rate_hz);
+    const uint32_t active_rate = std::max(st.capture_rate_hz, st.render_rate_hz);
+    if (st.fifo_samples > 0 && active_rate > 0) {
+        st.fifo_ms = (static_cast<double>(st.fifo_samples) * 1000.0) / static_cast<double>(active_rate);
+        st.low_fifo_warning = (st.fifo_ms < 30.0);
+    }
 
     std::ostringstream oss;
     oss << "Ready (Render " << (st.render_rate_hz / 1000) << " kHz / Capture "
@@ -239,11 +245,37 @@ void finalize_pair_status(CablePairStatus& st) {
     if (st.is_default_playback) {
         oss << ", Default Playback";
     }
+    if (st.fifo_samples > 0) {
+        oss << ", FIFO " << st.fifo_samples << " smpl";
+        if (st.fifo_ms > 0.0) {
+            oss << " (" << std::fixed << std::setprecision(1) << st.fifo_ms << " ms)";
+        }
+    }
     oss << ")";
     if (st.rate_mismatch) {
         oss << " [RATE MISMATCH]";
     }
+    if (st.low_fifo_warning) {
+        oss << " [LOW FIFO <30ms]";
+    }
     st.detail = oss.str();
+}
+
+uint32_t read_reg_dword_hklm(const wchar_t* subkey, const wchar_t* value_name) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0, KEY_QUERY_VALUE | KEY_WOW64_64KEY, &hKey) != ERROR_SUCCESS ||
+        !hKey) {
+        return 0;
+    }
+    DWORD type = 0;
+    DWORD data = 0;
+    DWORD size = sizeof(data);
+    LONG rc = RegQueryValueExW(hKey, value_name, nullptr, &type, reinterpret_cast<LPBYTE>(&data), &size);
+    RegCloseKey(hKey);
+    if (rc == ERROR_SUCCESS && type == REG_DWORD && size == sizeof(DWORD)) {
+        return static_cast<uint32_t>(data);
+    }
+    return 0;
 }
 
 } // namespace
@@ -300,6 +332,8 @@ CableHealthReport inspect_virtual_cables() {
     inspect_flow(enumerator.get(), eRender, default_render_id, rep.normal_cable, rep.hifi_cable);
     inspect_flow(enumerator.get(), eCapture, default_render_id, rep.normal_cable, rep.hifi_cable);
 
+    rep.hifi_cable.fifo_samples = read_reg_dword_hklm(L"SOFTWARE\\VB-Audio\\Cable", L"VBAudioHFVAIO");
+
     finalize_pair_status(rep.normal_cable);
     finalize_pair_status(rep.hifi_cable);
 
@@ -323,6 +357,15 @@ CableHealthReport inspect_virtual_cables() {
             rep.warnings.push_back("Hi-Fi Cable Render vs Capture sample rates do not match (" +
                                    std::to_string(rep.hifi_cable.render_rate_hz) + " Hz vs " +
                                    std::to_string(rep.hifi_cable.capture_rate_hz) + " Hz).");
+        }
+        if (rep.hifi_cable.low_fifo_warning) {
+            const uint32_t active_rate = std::max(rep.hifi_cable.capture_rate_hz, rep.hifi_cable.render_rate_hz);
+            std::ostringstream woss;
+            woss << "Hi-Fi Cable FIFO is only " << rep.hifi_cable.fifo_samples
+                 << " samples (" << std::fixed << std::setprecision(1) << rep.hifi_cable.fifo_ms
+                 << " ms at " << (active_rate / 1000)
+                 << " kHz). For 192/384 kHz, increase Hi-Fi Cable Control Panel -> Options -> Max Latency to 16384+ samples and reboot Windows.";
+            rep.warnings.push_back(woss.str());
         }
     }
 

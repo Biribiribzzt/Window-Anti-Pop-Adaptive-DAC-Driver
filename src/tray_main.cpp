@@ -366,6 +366,7 @@ struct TrayTelemetry {
     uint64_t iso_errors = 0;
     uint64_t underruns = 0;
     uint64_t cap_glitches = 0;
+    uint64_t ring_overruns = 0;
     bool vol_sync = true;
     bool vol_muted = false;
     int vol_pct = 100;
@@ -594,7 +595,7 @@ std::wstring build_tooltip(const TrayTelemetry& t) {
             } else {
                 oss << t.vol_pct << "%";
             }
-            oss << " | " << (t.iso_errors + t.underruns) << " err";
+            oss << " | " << (t.iso_errors + t.underruns + t.cap_glitches + t.ring_overruns) << " err";
             break;
         }
         case TrayVisualState::Waiting:
@@ -680,6 +681,7 @@ void supervisor_main(AppState* app) {
             app->telemetry.iso_errors = 0;
             app->telemetry.underruns = 0;
             app->telemetry.cap_glitches = 0;
+            app->telemetry.ring_overruns = 0;
             app->telemetry.vol_sync = c.volume_sync;
             app->telemetry.vol_muted = false;
             app->telemetry.vol_pct = 100;
@@ -940,9 +942,11 @@ void supervisor_main(AppState* app) {
         uint64_t prev_iso_err = 0;
         uint64_t prev_underruns = 0;
         uint64_t prev_glitches = 0;
+        uint64_t prev_overruns = 0;
         const auto stream_start_tp = std::chrono::steady_clock::now();
         auto last_glitch_tp = std::chrono::steady_clock::time_point::min();
         auto last_iso_err_log_tp = std::chrono::steady_clock::time_point::min();
+        auto last_cap_ovr_log_tp = std::chrono::steady_clock::time_point::min();
         bool need_reconnect_delay = false;
 
         for (;;) {
@@ -952,13 +956,15 @@ void supervisor_main(AppState* app) {
             const double fill_ms = (fill_frames * 1000.0) / static_cast<double>(resolved_rate);
             const double drift_ppm = resampler.current_ppm();
             const uint64_t total_underruns = iso_st.underruns + resampler.underruns();
+            const uint64_t ring_overruns = ring.overrun_count();
 
             const auto now = std::chrono::steady_clock::now();
             const bool past_warmup = (now - stream_start_tp >= std::chrono::seconds(1));
             if (past_warmup &&
                 (iso_st.iso_errors > prev_iso_err ||
                  total_underruns > prev_underruns ||
-                 cap_st.glitches > prev_glitches)) {
+                 cap_st.glitches > prev_glitches ||
+                 ring_overruns > prev_overruns)) {
                 last_glitch_tp = now;
             }
             if (iso_st.iso_errors > prev_iso_err &&
@@ -975,9 +981,24 @@ void supervisor_main(AppState* app) {
                 echoa::append_tray_log(app->log_path, eoss.str());
                 last_iso_err_log_tp = now;
             }
+            if (past_warmup &&
+                (cap_st.glitches > prev_glitches || ring_overruns > prev_overruns) &&
+                (last_cap_ovr_log_tp == std::chrono::steady_clock::time_point::min() ||
+                 now - last_cap_ovr_log_tp >= std::chrono::seconds(2))) {
+                std::ostringstream goss;
+                goss << "Capture glitch/overrun: cap_glitches=" << cap_st.glitches
+                     << " (+" << (cap_st.glitches - prev_glitches) << ")"
+                     << " ring_overruns=" << ring_overruns
+                     << " (+" << (ring_overruns - prev_overruns) << ")"
+                     << " fill_ms=" << std::fixed << std::setprecision(2) << fill_ms
+                     << " drift_ppm=" << std::setprecision(1) << drift_ppm;
+                echoa::append_tray_log(app->log_path, goss.str());
+                last_cap_ovr_log_tp = now;
+            }
             prev_iso_err = iso_st.iso_errors;
             prev_underruns = total_underruns;
             prev_glitches = cap_st.glitches;
+            prev_overruns = ring_overruns;
 
             if (adaptive_mode && past_warmup) {
                 const double elapsed_sec =
@@ -1024,6 +1045,7 @@ void supervisor_main(AppState* app) {
                 app->telemetry.iso_errors = iso_st.iso_errors;
                 app->telemetry.underruns = total_underruns;
                 app->telemetry.cap_glitches = cap_st.glitches;
+                app->telemetry.ring_overruns = ring_overruns;
                 app->telemetry.vol_sync = vol_sync_active;
                 app->telemetry.vol_muted = vol_muted;
                 app->telemetry.vol_pct = vol_pct;
@@ -1201,7 +1223,9 @@ void show_context_menu(HWND hwnd, AppState& app) {
         oss << std::fixed << std::setprecision(1)
             << "Drift: " << std::showpos << t.drift_ppm << std::noshowpos << " ppm"
             << " | Err: " << t.iso_errors
-            << " | Underruns: " << t.underruns;
+            << " | Underruns: " << t.underruns
+            << " | CapGlitch: " << t.cap_glitches
+            << " | Overruns: " << t.ring_overruns;
         append_disabled_info(menu, oss.str());
     }
 

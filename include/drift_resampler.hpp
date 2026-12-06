@@ -15,6 +15,7 @@ struct ResamplerConfig {
     double kp = 1.0e-5;
     double ki = 1.0e-7;
     double max_trim_ppm = 500.0;
+    double fill_smooth_sec = 0.15;
 };
 
 /// 4-point Hermite cubic fractional stereo resampler driven by a PI fill-level controller.
@@ -47,6 +48,8 @@ private:
     double phase_{0.0};
     float hist_[4][2]{};
     bool primed_{false};
+    double smoothed_fill_frames_{0.0};
+    bool fill_filter_init_{false};
 
     std::atomic<double> current_ppm_{0.0};
     std::atomic<double> last_fill_frames_{0.0};
