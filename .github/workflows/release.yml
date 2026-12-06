@@ -23,7 +23,7 @@ jobs:
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
             $ver = "${{ github.ref_name }}".TrimStart('v')
           } else {
-            $ver = "1.1.0"
+            $ver = "1.1.1"
           }
           "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -50,11 +50,19 @@ jobs:
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Clean -Test -Compiler "${{ steps.meta.outputs.compiler }}"
 
-      - name: Build Bundled WHQL libusbK Helper (wdi-simple.exe)
+      - name: Build Bundled WHQL libusbK Helper (wdi-simple.exe) & Audit DLLs
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_wdi_simple.ps1 -Compiler gcc
           .\build\wdi-simple.exe --help
+          $od = (Get-Command objdump -ErrorAction SilentlyContinue).Source
+          if (-not $od) { $od = "C:\mingw64\bin\objdump.exe" }
+          foreach ($bin in @("build\antipop_dac_cli.exe", "build\antipop_dac_tray.exe", "build\antipop_dac_configurator.exe", "build\wdi-simple.exe")) {
+            $bad = & $od -p $bin | Select-String "DLL Name:" | Where-Object { $_.Line -match "(?i)(libgcc|libstdc\+\+|libwinpthread|libiconv|libintl|msys-)" }
+            if ($bad) {
+              throw "$bin has disallowed MinGW runtime DLL dependencies: $($bad -join ', ')"
+            }
+          }
 
       - name: Package Setup EXE, MSI, and Portable ZIP
         shell: pwsh

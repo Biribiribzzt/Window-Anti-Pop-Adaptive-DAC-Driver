@@ -28,9 +28,9 @@ Windows Apps ─► VB-Audio Virtual Cable / Hi-Fi Cable ("CABLE Input" -> "CABL
 ## 3-Step Quickstart (Windows Installer / Portable Release)
 
 ### 1. Install or Extract
-- **Windows Setup EXE (Recommended for most users):** Download `AntiPopDac-v1.1.0-win64-Setup.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `C:\Program Files\Window Anti-Pop Adaptive DAC` with bundled `wdi-simple.exe`, Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
-- **Windows Installer MSI:** Download `AntiPopDac-v1.1.0-win64.msi` for native Windows Installer / silent enterprise deployment (`msiexec /i AntiPopDac-v1.1.0-win64.msi /passive`).
-- **Portable ZIP / From Source:** Extract `AntiPopDac-v1.1.0-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
+- **Windows Setup EXE (Recommended for most users):** Download `AntiPopDac-v1.1.1-win64-Setup.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `C:\Program Files\Window Anti-Pop Adaptive DAC` with bundled `wdi-simple.exe`, Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
+- **Windows Installer MSI:** Download `AntiPopDac-v1.1.1-win64.msi` for native Windows Installer / silent enterprise deployment (`msiexec /i AntiPopDac-v1.1.1-win64.msi /passive`).
+- **Portable ZIP / From Source:** Extract `AntiPopDac-v1.1.1-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
 
 ### 2. Configure Your DAC & Virtual Cable in the Configurator
 Launch **Anti-Pop DAC Configurator** (`antipop_dac_configurator.exe`):

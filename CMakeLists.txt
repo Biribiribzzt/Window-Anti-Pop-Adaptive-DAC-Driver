@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(antipop_dac_driver VERSION 1.1.0 LANGUAGES CXX)
+project(antipop_dac_driver VERSION 1.1.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -9,6 +9,9 @@ if(MSVC)
     add_compile_options(/W4 /O2)
 else()
     add_compile_options(-O2 -Wall -Wextra)
+    if(MINGW)
+        add_link_options(-static -static-libgcc -static-libstdc++)
+    endif()
 endif()
 
 set(ANTIPOP_COMMON_LIBS

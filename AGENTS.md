@@ -6,9 +6,9 @@
 - Build and maintain a Vanguard-safe, Secure Boot compatible, pure user-mode Windows USB Audio Class 2.0 (UAC2) adaptive audio bridge & configurator (`antipop_dac_configurator.exe`, `antipop_dac_tray.exe`, `antipop_dac_cli.exe`) supporting any UAC2 USB DAC via WHQL `libusbK`/`WinUSB`, WASAPI capture (VB-Cable / Hi-Fi Cable), lock-free adaptive SPSC ring buffering, and PI Hermite cubic clock-drift resampling.
 
 ## Current State & Next Steps
-- **Status:** Prepared **`v1.1.0`** release pipeline with fixed `wdi-simple.exe` build (`WdfCoInstaller01009.dll` detection & `embedder_files.h` patch), Win32 `VS_VERSION_INFO 1.1.0.0`, per-machine Inno Setup `.exe` installer, per-machine WiX v5 `.msi` installer (`installer/AntiPopDac.wxs`), portable `.zip`, and automated GitHub Actions release publishing.
+- **Status:** Prepared **`v1.1.1`** self-contained static-runtime release (`-static -static-libgcc -static-libstdc++` + automated `objdump -p` DLL audit in `build.ps1` and CI) eliminating MinGW `libwinpthread-1.dll` (`nanosleep64`) / `libstdc++-6.dll` / `libgcc_s_seh-1.dll` runtime errors, plus clean `.exe` / `.msi` / `.zip` release artifacts (`.wixpdb` excluded from `dist/`).
 - **Active Requests & TODOs:**
-  - [x] Verify `build.ps1 -Clean -Test`, `build_wdi_simple.ps1`, and `package_release.ps1` locally, push `main` and watch CI green, then tag & publish `v1.1.0` with `.exe`, `.msi`, and `.zip` assets.
+  - [x] Verify static-linked build & zero-MinGW-DLL audit locally, push `main` and watch CI green, then publish `v1.1.1`.
 
 ## Key Files / Project Map
 - `include/uac2_descriptors.hpp`, `src/uac2_descriptors.cpp` — UAC2 descriptor parser, USB hub IOCTL inspector, and universal `discover_uac2_devices()` enumerator.
@@ -25,8 +25,8 @@
 
 ## Frequent Processes
 - Build & run all unit/self tests: `powershell -ExecutionPolicy Bypass -File .\build.ps1 -Clean -Test`
-- Package release ZIP (and Setup EXE / MSI if Inno Setup 6 & WiX v5 installed): `powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -Version 1.1.0`
-- Compiler: `C:\Strawberry\c\bin\g++.exe -std=c++20 -O2 -Wall -Wextra -Iinclude` + `windres.exe`
+- Package release ZIP (and Setup EXE / MSI if Inno Setup 6 & WiX v5 installed): `powershell -ExecutionPolicy Bypass -File .\scripts\package_release.ps1 -Version 1.1.1`
+- Compiler: `C:\Strawberry\c\bin\g++.exe -std=c++20 -O2 -Wall -Wextra -Iinclude -static -static-libgcc -static-libstdc++` + `windres.exe` (must pass `objdump -p` check for Windows system DLLs only)
 - Live DAC discovery & inspection: `.\build\antipop_dac_cli.exe --list-dacs` and `.\build\antipop_dac_cli.exe --inspect`
 
 ## Additional Rules & Key Decisions
@@ -36,6 +36,7 @@
 - PowerShell scripts must remain Windows PowerShell 5.1 compatible (no `&&` or `||`).
 
 ## Recent Timeline (Latest 5–10 Tasks)
+- `2026-12-06` | Released v1.1.1 static-linked runtime & clean installers | Added `-static -static-libgcc -static-libstdc++` across [build.ps1](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/build.ps1), [CMakeLists.txt](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/CMakeLists.txt), and `objdump -p` MinGW DLL dependency checks in `build.ps1` & [release.yml](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/.github/workflows/release.yml) (fixing `nanosleep64` / `libwinpthread-1.dll` entry-point error), stripped `.wixpdb` in [package_release.ps1](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/scripts/package_release.ps1), and bumped to `1.1.1`.
 - `2026-12-06` | Released v1.1.0 `.exe` + `.msi` + `.zip` installers & fixed `wdi-simple.exe` build | Fixed `WdfCoInstaller01009.dll` detection & `embedder_files.h` patch in [build_wdi_simple.ps1](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/scripts/build_wdi_simple.ps1), added WiX v5 [AntiPopDac.wxs](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/installer/AntiPopDac.wxs), updated per-machine [AntiPopDacSetup.iss](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/installer/AntiPopDacSetup.iss) & [release.yml](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/.github/workflows/release.yml), bumped `1.1.0` metadata in [app.rc](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/resources/app.rc) & [CMakeLists.txt](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/CMakeLists.txt).
 - `2026-12-06` | Built Universal UAC2 Configurator, Multi-DAC Tray/CLI, Installers, CI & README | Added [driver_manager.cpp](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/src/driver_manager.cpp), [cable_health.cpp](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/src/cable_health.cpp), [configurator_main.cpp](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/src/configurator_main.cpp), multi-DAC discovery/profiles/migration, installers, CI workflow, and revamped [README.md](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/README.md); verified 0 warnings, all 5 test suites passing, live Echo-A `libusbK` streaming after automatic `EchoAUac2` migration, and portable ZIP build.
 - `2026-12-06` | Implemented seamless Adaptive SPSC Ring (`16->24->32->48 ms`) & prepared GitHub release | Added `AdaptiveBufferController` & lock-free target fill updates in [drift_resampler.hpp](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/include/drift_resampler.hpp) / [drift_resampler.cpp](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/src/drift_resampler.cpp), integrated into [tray_main.cpp](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/src/tray_main.cpp) & [main.cpp](file:///C:/Users/inter/.gemini/antigravity/scratch/echoa-uac2-driver/src/main.cpp), added `.gitignore` & MIT `LICENSE`.

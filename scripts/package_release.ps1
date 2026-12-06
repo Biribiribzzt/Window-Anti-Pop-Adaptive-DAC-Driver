@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.1.1",
     [switch]$SkipBuild,
     [switch]$SkipTests,
     [switch]$RequireAllInstallers
@@ -13,7 +13,7 @@ $buildDir = Join-Path $repoRoot "build"
 $distDir = Join-Path $repoRoot "dist"
 $verNorm = ($Version -replace '^v', '').Trim()
 if (-not $verNorm) {
-    $verNorm = "1.1.0"
+    $verNorm = "1.1.1"
 }
 
 Push-Location $repoRoot
@@ -112,6 +112,7 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "WiX build failed with exit code $LASTEXITCODE"
         }
+        Get-ChildItem -Path $distDir -Filter "*.wixpdb" -ErrorAction SilentlyContinue | Remove-Item -Force
         Write-Host "[package] Created $msiPath"
     } else {
         Write-Host "[package] WiX CLI (wix.exe) not found locally; skipped .msi build."

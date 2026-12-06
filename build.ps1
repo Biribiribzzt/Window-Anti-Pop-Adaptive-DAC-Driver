@@ -24,6 +24,11 @@ if (-not (Test-Path $windres)) {
     $wrCmd = Get-Command windres -ErrorAction SilentlyContinue
     $windres = if ($wrCmd) { $wrCmd.Source } else { $null }
 }
+$objdump = Join-Path $compilerDir "objdump.exe"
+if (-not (Test-Path $objdump)) {
+    $odCmd = Get-Command objdump -ErrorAction SilentlyContinue
+    $objdump = if ($odCmd) { $odCmd.Source } else { $null }
+}
 
 Push-Location $PSScriptRoot
 try {
@@ -51,6 +56,7 @@ try {
     }
 
     $cxxFlags = @("-std=c++20", "-O2", "-Wall", "-Wextra", "-Iinclude")
+    $linkFlags = @("-static", "-static-libgcc", "-static-libstdc++")
     $commonLibs = @("-lwinusb", "-lsetupapi", "-lole32", "-lavrt", "-luuid")
     $guiLibs = @("-lshell32", "-luser32", "-lgdi32", "-ladvapi32")
     $configuratorLibs = @("-lsetupapi", "-lole32", "-luuid", "-lshell32", "-luser32", "-lgdi32", "-ladvapi32", "-lcomctl32", "-lcomdlg32", "-lwinhttp", "-luxtheme")
@@ -71,6 +77,7 @@ try {
         $argsList += $ExtraFlags
         $argsList += $Sources
         $argsList += @("-o", $OutputExe)
+        $argsList += $linkFlags
         $argsList += $Libs
         $argsList += $ExtraLibs
 
@@ -203,6 +210,21 @@ try {
             & ".\$cfgExe" --self-test
             if ($LASTEXITCODE -ne 0) {
                 throw "$cfgExe --self-test failed with exit code $LASTEXITCODE"
+            }
+        }
+
+        if ($objdump) {
+            Write-Host ""
+            Write-Host "[test] Auditing DLL imports (must have zero MinGW runtime DLL dependencies) ..."
+            $auditBins = @($cliExe, $trayExe, $cfgExe, "build/wdi-simple.exe") | Where-Object { Test-Path $_ }
+            foreach ($bin in $auditBins) {
+                $dllLines = & $objdump -p $bin | Select-String "DLL Name:"
+                $bad = $dllLines | Where-Object { $_.Line -match "(?i)(libgcc|libstdc\+\+|libwinpthread|libiconv|libintl|msys-)" }
+                if ($bad) {
+                    $badText = ($bad | ForEach-Object { $_.Line.Trim() }) -join ", "
+                    throw "$bin depends on non-Windows MinGW runtime DLL(s): $badText"
+                }
+                Write-Host "  [OK] $bin -> pure Windows system DLL imports only"
             }
         }
 
