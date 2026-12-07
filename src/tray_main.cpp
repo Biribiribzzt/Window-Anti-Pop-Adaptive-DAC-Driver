@@ -38,6 +38,73 @@ constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT WM_TRAY_UPDATE = WM_APP + 2;
 constexpr UINT kTrayIconId = 1;
 
+void disable_process_power_throttling() {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) {
+        return;
+    }
+    struct ProcessPowerThrottlingStateLocal {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    };
+    using FnSetProcessInformation = BOOL (WINAPI*)(HANDLE, int, PVOID, ULONG);
+    FnSetProcessInformation fn = nullptr;
+    FARPROC sym = GetProcAddress(k32, "SetProcessInformation");
+    if (!sym) {
+        return;
+    }
+    std::memcpy(&fn, &sym, sizeof(fn));
+
+    // ProcessPowerThrottling = 4; ExecutionSpeed (0x1) + IgnoreTimerResolution (0x4)
+    ProcessPowerThrottlingStateLocal state{1u, 0x1u | 0x4u, 0u};
+    if (!fn(GetCurrentProcess(), 4, &state, sizeof(state))) {
+        state.ControlMask = 0x1u;
+        fn(GetCurrentProcess(), 4, &state, sizeof(state));
+    }
+}
+
+class TimerResolutionGuard {
+public:
+    explicit TimerResolutionGuard(UINT period_ms = 1) {
+        winmm_ = LoadLibraryW(L"winmm.dll");
+        if (!winmm_) {
+            return;
+        }
+        using FnTimePeriod = UINT (WINAPI*)(UINT);
+        FnTimePeriod begin_fn = nullptr;
+        FARPROC s1 = GetProcAddress(winmm_, "timeBeginPeriod");
+        FARPROC s2 = GetProcAddress(winmm_, "timeEndPeriod");
+        if (s1 && s2) {
+            std::memcpy(&begin_fn, &s1, sizeof(begin_fn));
+            std::memcpy(&end_fn_, &s2, sizeof(end_fn_));
+            if (begin_fn(period_ms) == 0) {
+                period_ms_ = period_ms;
+                active_ = true;
+            }
+        }
+    }
+
+    ~TimerResolutionGuard() {
+        if (active_ && end_fn_) {
+            end_fn_(period_ms_);
+        }
+        if (winmm_) {
+            FreeLibrary(winmm_);
+            winmm_ = nullptr;
+        }
+    }
+
+    TimerResolutionGuard(const TimerResolutionGuard&) = delete;
+    TimerResolutionGuard& operator=(const TimerResolutionGuard&) = delete;
+
+private:
+    HMODULE winmm_ = nullptr;
+    UINT (WINAPI* end_fn_)(UINT) = nullptr;
+    UINT period_ms_ = 0;
+    bool active_ = false;
+};
+
 enum MenuCmd : UINT {
     IDM_RATE_AUTO = 1001,
     IDM_RATE_48000 = 1002,
@@ -938,11 +1005,13 @@ void supervisor_main(AppState* app) {
         }
         last_logged_state = TrayVisualState::Streaming;
         last_logged_error.clear();
+        SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
 
         uint64_t prev_iso_err = 0;
         uint64_t prev_underruns = 0;
         uint64_t prev_glitches = 0;
         uint64_t prev_overruns = 0;
+        uint64_t prev_pipe_resyncs = 0;
         const auto stream_start_tp = std::chrono::steady_clock::now();
         auto last_glitch_tp = std::chrono::steady_clock::time_point::min();
         auto last_iso_err_log_tp = std::chrono::steady_clock::time_point::min();
@@ -999,6 +1068,12 @@ void supervisor_main(AppState* app) {
             prev_underruns = total_underruns;
             prev_glitches = cap_st.glitches;
             prev_overruns = ring_overruns;
+            if (iso_st.pipe_resyncs > prev_pipe_resyncs) {
+                echoa::append_tray_log(
+                    app->log_path,
+                    "libusbK ISO pipe resynced (total=" + std::to_string(iso_st.pipe_resyncs) + ")");
+                prev_pipe_resyncs = iso_st.pipe_resyncs;
+            }
 
             if (adaptive_mode && past_warmup) {
                 const double elapsed_sec =
@@ -1089,6 +1164,7 @@ void supervisor_main(AppState* app) {
             }
         }
 
+        SetThreadExecutionState(ES_CONTINUOUS);
         streamer.stop();
         capture.stop();
         if (vol_sync_active) {
@@ -1752,6 +1828,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE /*hPrevInstance*/, LPSTR /*lpC
     }
 
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    disable_process_power_throttling();
+    TimerResolutionGuard timer_res_guard(1);
 
     AppState app;
     app.config_path = echoa::get_default_config_path();

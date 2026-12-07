@@ -79,6 +79,17 @@ struct LibusbKApi {
         LPOVERLAPPED Overlapped);
     using FnUsbK_AbortPipe = BOOL (WINAPI*)(KUSB_HANDLE InterfaceHandle, UCHAR PipeID);
     using FnUsbK_ResetPipe = BOOL (WINAPI*)(KUSB_HANDLE InterfaceHandle, UCHAR PipeID);
+    using FnUsbK_SetPipePolicy = BOOL (WINAPI*)(
+        KUSB_HANDLE InterfaceHandle,
+        UCHAR PipeID,
+        ULONG PolicyType,
+        ULONG ValueLength,
+        PVOID Value);
+    using FnUsbK_SetPowerPolicy = BOOL (WINAPI*)(
+        KUSB_HANDLE InterfaceHandle,
+        ULONG PolicyType,
+        ULONG ValueLength,
+        PVOID Value);
     using FnUsbK_IsoWritePipe = BOOL (WINAPI*)(
         KUSB_HANDLE InterfaceHandle,
         UCHAR PipeID,
@@ -110,6 +121,8 @@ struct LibusbKApi {
     FnUsbK_ControlTransfer UsbK_ControlTransfer = nullptr;
     FnUsbK_AbortPipe UsbK_AbortPipe = nullptr;
     FnUsbK_ResetPipe UsbK_ResetPipe = nullptr;
+    FnUsbK_SetPipePolicy UsbK_SetPipePolicy = nullptr;
+    FnUsbK_SetPowerPolicy UsbK_SetPowerPolicy = nullptr;
     FnUsbK_IsoWritePipe UsbK_IsoWritePipe = nullptr;
     FnUsbK_IsoReadPipe UsbK_IsoReadPipe = nullptr;
     FnUsbK_GetOverlappedResult UsbK_GetOverlappedResult = nullptr;
@@ -159,6 +172,9 @@ struct LibusbKApi {
             unload();
             return false;
         }
+        // Optional pipe/power policy exports (non-fatal if unavailable)
+        (void)load_proc(dll, "UsbK_SetPipePolicy", UsbK_SetPipePolicy, missing);
+        (void)load_proc(dll, "UsbK_SetPowerPolicy", UsbK_SetPowerPolicy, missing);
         return true;
     }
 
@@ -172,6 +188,8 @@ struct LibusbKApi {
         UsbK_ControlTransfer = nullptr;
         UsbK_AbortPipe = nullptr;
         UsbK_ResetPipe = nullptr;
+        UsbK_SetPipePolicy = nullptr;
+        UsbK_SetPowerPolicy = nullptr;
         UsbK_IsoWritePipe = nullptr;
         UsbK_IsoReadPipe = nullptr;
         UsbK_GetOverlappedResult = nullptr;
@@ -646,6 +664,99 @@ bool is_fatal_usb_error(DWORD gle) {
            gle == ERROR_OPERATION_ABORTED;
 }
 
+class PageAlignedBuffer {
+public:
+    PageAlignedBuffer() = default;
+    ~PageAlignedBuffer() { release(); }
+
+    PageAlignedBuffer(const PageAlignedBuffer&) = delete;
+    PageAlignedBuffer& operator=(const PageAlignedBuffer&) = delete;
+
+    PageAlignedBuffer(PageAlignedBuffer&& other) noexcept
+        : ptr_(other.ptr_), size_(other.size_), cap_(other.cap_) {
+        other.ptr_ = nullptr;
+        other.size_ = 0;
+        other.cap_ = 0;
+    }
+
+    PageAlignedBuffer& operator=(PageAlignedBuffer&& other) noexcept {
+        if (this != &other) {
+            release();
+            ptr_ = other.ptr_;
+            size_ = other.size_;
+            cap_ = other.cap_;
+            other.ptr_ = nullptr;
+            other.size_ = 0;
+            other.cap_ = 0;
+        }
+        return *this;
+    }
+
+    uint8_t* data() noexcept { return ptr_; }
+    const uint8_t* data() const noexcept { return ptr_; }
+    size_t size() const noexcept { return size_; }
+
+    void assign(size_t n, uint8_t fill = 0) {
+        if (n == 0) {
+            size_ = 0;
+            return;
+        }
+        if (n > cap_) {
+            release();
+            const size_t aligned_cap = (n + 4095u) & ~size_t{4095u};
+            ptr_ = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, aligned_cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (ptr_ == nullptr) {
+                throw std::bad_alloc();
+            }
+            cap_ = aligned_cap;
+        }
+        size_ = n;
+        std::memset(ptr_, fill, n);
+    }
+
+    void resize(size_t n, uint8_t fill = 0) {
+        if (n <= cap_) {
+            if (n > size_ && ptr_ != nullptr) {
+                std::memset(ptr_ + size_, fill, n - size_);
+            }
+            size_ = n;
+            return;
+        }
+        const size_t aligned_cap = (n + 4095u) & ~size_t{4095u};
+        uint8_t* new_ptr = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, aligned_cap, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        if (new_ptr == nullptr) {
+            throw std::bad_alloc();
+        }
+        const size_t copied = std::min(size_, n);
+        if (copied > 0 && ptr_ != nullptr) {
+            std::memcpy(new_ptr, ptr_, copied);
+        }
+        if (n > copied) {
+            std::memset(new_ptr + copied, fill, n - copied);
+        }
+        release();
+        ptr_ = new_ptr;
+        size_ = n;
+        cap_ = aligned_cap;
+    }
+
+private:
+    void release() noexcept {
+        if (ptr_ != nullptr) {
+            VirtualFree(ptr_, 0, MEM_RELEASE);
+            ptr_ = nullptr;
+        }
+        size_ = 0;
+        cap_ = 0;
+    }
+
+    uint8_t* ptr_ = nullptr;
+    size_t size_ = 0;
+    size_t cap_ = 0;
+};
+
 } // namespace
 
 IsoBufferLayout compute_iso_buffer_layout(
@@ -759,7 +870,7 @@ struct WinUsbUac2Streamer::Impl {
 
     // libusbK OUT slot
     struct KisoSlot {
-        std::vector<uint8_t> buf;
+        PageAlignedBuffer buf;
         KISO_CONTEXT* iso_ctx = nullptr;
         OVERLAPPED ov{};
         bool pending = false;
@@ -1516,6 +1627,8 @@ struct WinUsbUac2Streamer::Impl {
 
         size_t head_idx = 0;
         size_t consecutive_errors = 0;
+        size_t consecutive_partial_err_urbs = 0;
+        auto last_pipe_resync_tp = std::chrono::steady_clock::time_point::min();
         constexpr size_t kMaxConsecutiveErrors = 8;
 
         while (!stop_requested.load(std::memory_order_acquire)) {
@@ -1614,6 +1727,7 @@ struct WinUsbUac2Streamer::Impl {
                 }
 
                 if (!ok || all_pkts_failed) {
+                    consecutive_partial_err_urbs = 0;
                     if ((!stop_requested.load(std::memory_order_acquire) && !ok && is_fatal_usb_error(gle)) ||
                         ++consecutive_errors >= kMaxConsecutiveErrors) {
                         abort_fatal = true;
@@ -1621,6 +1735,42 @@ struct WinUsbUac2Streamer::Impl {
                     }
                 } else {
                     consecutive_errors = 0;
+                    if (slot.iso_ctx->ErrorCount > 0) {
+                        ++consecutive_partial_err_urbs;
+                    } else {
+                        consecutive_partial_err_urbs = 0;
+                    }
+                }
+
+                if (consecutive_partial_err_urbs >= 8 &&
+                    (last_pipe_resync_tp == std::chrono::steady_clock::time_point::min() ||
+                     now - last_pipe_resync_tp >= std::chrono::seconds(10))) {
+                    libusbk.UsbK_AbortPipe(kusb_as_handle, chosen_alt.ep_out_addr);
+                    for (auto& s : kiso_slots) {
+                        if (s.pending) {
+                            UINT dummy = 0;
+                            libusbk.UsbK_GetOverlappedResult(kusb_as_handle, &s.ov, &dummy, TRUE);
+                            s.pending = false;
+                        }
+                    }
+                    libusbk.UsbK_ResetPipe(kusb_as_handle, chosen_alt.ep_out_addr);
+                    for (size_t i = 0; i < kiso_slots.size(); ++i) {
+                        if (!submit_kiso_out(kiso_slots[i], float_scratch, packet_lengths, frame_accum)) {
+                            const DWORD resync_gle = GetLastError();
+                            if (is_fatal_usb_error(resync_gle) || ++consecutive_errors >= kMaxConsecutiveErrors) {
+                                abort_fatal = true;
+                                break;
+                            }
+                        }
+                    }
+                    head_idx = 0;
+                    consecutive_partial_err_urbs = 0;
+                    last_pipe_resync_tp = now;
+                    {
+                        std::lock_guard<std::mutex> lk(stats_mutex);
+                        stats.pipe_resyncs++;
+                    }
+                    break;
                 }
 
                 if (!submit_kiso_out(slot, float_scratch, packet_lengths, frame_accum)) {
@@ -1899,6 +2049,26 @@ bool WinUsbUac2Streamer::open(const IsoStreamConfig& cfg, std::string& err) {
             return false;
         }
         impl_->has_fb_pipe = (impl_->chosen_alt.ep_fb_addr != 0);
+
+        if (impl_->libusbk.UsbK_SetPowerPolicy != nullptr) {
+            UCHAR auto_suspend = 0;
+            impl_->libusbk.UsbK_SetPowerPolicy(
+                impl_->kusb_handle, 0x81 /*AUTO_SUSPEND*/, sizeof(auto_suspend), &auto_suspend);
+        }
+        impl_->libusbk.UsbK_ResetPipe(impl_->kusb_as_handle, impl_->chosen_alt.ep_out_addr);
+        if (impl_->libusbk.UsbK_SetPipePolicy != nullptr) {
+            UCHAR one = 1;
+            impl_->libusbk.UsbK_SetPipePolicy(
+                impl_->kusb_as_handle, impl_->chosen_alt.ep_out_addr,
+                0x09 /*RESET_PIPE_ON_RESUME*/, sizeof(one), &one);
+            impl_->libusbk.UsbK_SetPipePolicy(
+                impl_->kusb_as_handle, impl_->chosen_alt.ep_out_addr,
+                0x21 /*ISO_ALWAYS_START_ASAP*/, sizeof(one), &one);
+            USHORT iso_lat = impl_->is_high_speed ? 32u : 8u;
+            impl_->libusbk.UsbK_SetPipePolicy(
+                impl_->kusb_as_handle, impl_->chosen_alt.ep_out_addr,
+                0x20 /*ISO_START_LATENCY*/, sizeof(iso_lat), &iso_lat);
+        }
     } else {
         if (!WinUsb_SetCurrentAlternateSetting(impl_->as_handle, impl_->chosen_alt.alt_setting)) {
             err = "WinUsb_SetCurrentAlternateSetting(" +

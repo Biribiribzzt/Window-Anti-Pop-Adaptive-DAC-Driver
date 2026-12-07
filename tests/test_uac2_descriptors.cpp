@@ -461,10 +461,14 @@ void test_build_iso_packet_schedule() {
 }
 
 void test_streamer_lifecycle_state() {
+    echoa::IsoStats default_st{};
+    CHECK(default_st.pipe_resyncs == 0);
+
     echoa::WinUsbUac2Streamer streamer;
     CHECK(!streamer.is_running());
     CHECK(!streamer.has_fatal_error());
     CHECK(streamer.backend_name() == "none");
+    CHECK(streamer.stats().pipe_resyncs == 0);
 
     std::string err;
     CHECK(!streamer.start([](float*, size_t, double) {}, err));

@@ -75,7 +75,8 @@ enum ControlId : int {
     IDC_CHK_AUTO_SELECT = 116,
     IDC_BTN_SAVE_LAUNCH = 117,
     IDC_BTN_CLOSE = 118,
-    IDC_STATUSBAR = 119
+    IDC_STATUSBAR = 119,
+    IDC_BTN_USB_POWER = 120
 };
 
 struct DacRow {
@@ -120,6 +121,7 @@ struct ConfiguratorApp {
     HWND btn_dl_cable = nullptr;
     HWND btn_run_cable = nullptr;
     HWND btn_mmsys = nullptr;
+    HWND btn_usb_power = nullptr;
     HWND btn_recheck_cable = nullptr;
 
     HWND chk_startup = nullptr;
@@ -132,6 +134,7 @@ struct ConfiguratorApp {
     echoa::TrayConfig cfg;
     std::vector<DacRow> rows;
     echoa::CableHealthReport cable_report;
+    echoa::UsbPowerHealth usb_power;
     bool populating_list = false;
     std::atomic<bool> busy{false};
 };
@@ -253,8 +256,8 @@ void create_scaled_fonts(ConfiguratorApp& app) {
     HWND controls[] = {
         app.lbl_sub, app.grp_dac, app.lv_dac, app.btn_refresh, app.btn_bind, app.btn_restore,
         app.btn_remove, app.grp_cable, app.btn_dl_cable, app.btn_run_cable, app.btn_mmsys,
-        app.btn_recheck_cable, app.chk_startup, app.chk_auto_select, app.btn_save_launch,
-        app.btn_close, app.statusbar
+        app.btn_usb_power, app.btn_recheck_cable, app.chk_startup, app.chk_auto_select,
+        app.btn_save_launch, app.btn_close, app.statusbar
     };
     for (HWND c : controls) {
         if (c && app.ui_font) {
@@ -275,8 +278,8 @@ void layout_controls(ConfiguratorApp& app) {
     }
     RECT rc{};
     GetClientRect(app.hwnd, &rc);
-    const int cw = std::max(scale_dpi(680, app.dpi), static_cast<int>(rc.right - rc.left));
-    const int ch = std::max(scale_dpi(480, app.dpi), static_cast<int>(rc.bottom - rc.top));
+    const int cw = std::max(scale_dpi(720, app.dpi), static_cast<int>(rc.right - rc.left));
+    const int ch = std::max(scale_dpi(500, app.dpi), static_cast<int>(rc.bottom - rc.top));
     const int m = scale_dpi(14, app.dpi);
     const int gap = scale_dpi(8, app.dpi);
     const int sb_h = scale_dpi(24, app.dpi);
@@ -295,7 +298,7 @@ void layout_controls(ConfiguratorApp& app) {
     y += scale_dpi(26, app.dpi);
 
     const int bottom_bar_h = scale_dpi(40, app.dpi);
-    const int cable_grp_h = scale_dpi(168, app.dpi);
+    const int cable_grp_h = scale_dpi(176, app.dpi);
     const int dac_grp_h = std::max(scale_dpi(170, app.dpi), ch - sb_h - bottom_bar_h - cable_grp_h - y - gap * 2 - m);
 
     // DAC group
@@ -327,13 +330,15 @@ void layout_controls(ConfiguratorApp& app) {
 
     const int cbtn_y = cable_txt_y + cable_txt_h + scale_dpi(8, app.dpi);
     bx = inner_x;
-    const int w_dl = scale_dpi(165, app.dpi);
-    const int w_run = scale_dpi(195, app.dpi);
-    const int w_mmsys = scale_dpi(190, app.dpi);
-    const int w_rech = scale_dpi(100, app.dpi);
+    const int w_dl = scale_dpi(138, app.dpi);
+    const int w_run = scale_dpi(152, app.dpi);
+    const int w_mmsys = scale_dpi(124, app.dpi);
+    const int w_usb_pwr = scale_dpi(146, app.dpi);
+    const int w_rech = scale_dpi(78, app.dpi);
     MoveWindow(app.btn_dl_cable, bx, cbtn_y, w_dl, btn_h, TRUE); bx += w_dl + gap;
     MoveWindow(app.btn_run_cable, bx, cbtn_y, w_run, btn_h, TRUE); bx += w_run + gap;
     MoveWindow(app.btn_mmsys, bx, cbtn_y, w_mmsys, btn_h, TRUE); bx += w_mmsys + gap;
+    MoveWindow(app.btn_usb_power, bx, cbtn_y, w_usb_pwr, btn_h, TRUE); bx += w_usb_pwr + gap;
     MoveWindow(app.btn_recheck_cable, bx, cbtn_y, w_rech, btn_h, TRUE);
 
     // Bottom bar
@@ -390,6 +395,7 @@ void update_button_states(ConfiguratorApp& app) {
     EnableWindow(app.btn_dl_cable, idle ? TRUE : FALSE);
     EnableWindow(app.btn_run_cable, idle ? TRUE : FALSE);
     EnableWindow(app.btn_mmsys, idle ? TRUE : FALSE);
+    EnableWindow(app.btn_usb_power, idle ? TRUE : FALSE);
     EnableWindow(app.btn_recheck_cable, idle ? TRUE : FALSE);
     EnableWindow(app.btn_save_launch, idle ? TRUE : FALSE);
     EnableWindow(app.lv_dac, idle ? TRUE : FALSE);
@@ -519,16 +525,22 @@ void refresh_dac_list(ConfiguratorApp& app) {
 
 void refresh_cable_health(ConfiguratorApp& app) {
     app.cable_report = echoa::inspect_virtual_cables();
+    app.usb_power = echoa::query_usb_selective_suspend();
+    const bool usb_suspend_on =
+        app.usb_power.ac_selective_suspend_enabled || app.usb_power.dc_selective_suspend_enabled;
     std::ostringstream oss;
     oss << "Default Playback : "
         << (app.cable_report.default_playback_name.empty() ? "(Unknown)" : app.cable_report.default_playback_name)
         << "\r\n"
         << "VB-Cable (Std)   : " << app.cable_report.normal_cable.detail << "\r\n"
-        << "Hi-Fi Cable      : " << app.cable_report.hifi_cable.detail;
+        << "Hi-Fi Cable      : " << app.cable_report.hifi_cable.detail << "\r\n"
+        << "USB Suspend      : " << app.usb_power.detail;
     if (!app.cable_report.warnings.empty()) {
         oss << "\r\nAction Needed    : " << app.cable_report.warnings.front();
+    } else if (usb_suspend_on) {
+        oss << "\r\nAction Needed    : Click \"Disable USB Suspend\" to stop Windows USB selective suspend during gaming.";
     } else {
-        oss << "\r\nHealth Check     : All virtual cable routing checks passed.";
+        oss << "\r\nHealth Check     : All virtual cable & USB power checks passed.";
     }
     std::wstring w = echoa::utf8_to_wide(oss.str());
     SetWindowTextW(app.txt_cable, w.c_str());
@@ -804,9 +816,13 @@ LRESULT CALLBACK configurator_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
                 0, 0, 170, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_RUN_CABLE), hi, nullptr);
             app->btn_mmsys = CreateWindowExW(
-                0, L"BUTTON", L"Open Sound Settings (mmsys.cpl)",
+                0, L"BUTTON", L"Sound Settings",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                0, 0, 180, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_MMSYS), hi, nullptr);
+                0, 0, 120, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_MMSYS), hi, nullptr);
+            app->btn_usb_power = CreateWindowExW(
+                0, L"BUTTON", L"Disable USB Suspend",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                0, 0, 146, 28, hwnd, reinterpret_cast<HMENU>(IDC_BTN_USB_POWER), hi, nullptr);
             app->btn_recheck_cable = CreateWindowExW(
                 0, L"BUTTON", L"Re-check",
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
@@ -935,6 +951,21 @@ LRESULT CALLBACK configurator_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     ShellExecuteW(hwnd, L"open", L"control.exe", L"mmsys.cpl", nullptr, SW_SHOWNORMAL);
                     set_status_text(*app, "Opened Windows Sound settings (mmsys.cpl).");
                     break;
+                case IDC_BTN_USB_POWER: {
+                    std::string pwr_detail;
+                    std::string pwr_err;
+                    const bool ok = echoa::disable_usb_selective_suspend(pwr_detail, pwr_err);
+                    refresh_cable_health(*app);
+                    if (ok) {
+                        set_status_text(*app, "USB Selective Suspend: " + pwr_detail);
+                    } else {
+                        std::wstring werr = echoa::utf8_to_wide(
+                            "Failed to disable USB Selective Suspend:\n" + pwr_err);
+                        MessageBoxW(hwnd, werr.c_str(), kWindowTitle, MB_ICONWARNING | MB_OK);
+                        set_status_text(*app, "USB Selective Suspend update failed.");
+                    }
+                    break;
+                }
                 case IDC_BTN_RECHECK_CABLE:
                     refresh_cable_health(*app);
                     set_status_text(*app, app->cable_report.summary_line());
@@ -982,6 +1013,7 @@ int run_self_test() {
     std::string disc_err;
     (void)echoa::discover_uac2_devices(disc_err);
     (void)echoa::inspect_virtual_cables();
+    (void)echoa::query_usb_selective_suspend();
 
     wchar_t tmp_dir[MAX_PATH]{};
     DWORD len = GetTempPathW(MAX_PATH, tmp_dir);

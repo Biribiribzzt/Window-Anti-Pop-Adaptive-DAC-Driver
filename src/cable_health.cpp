@@ -15,6 +15,7 @@
 #include "tray_config.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cwctype>
 #include <iomanip>
 #include <sstream>
@@ -476,6 +477,181 @@ bool launch_downloaded_cable_installer(const std::wstring& file_path, std::strin
     }
 
     err = "Unsupported installer file type. Select the downloaded .zip or .exe installer.";
+    return false;
+}
+
+namespace {
+
+constexpr GUID kGuidSubUsb = {
+    0x2a737441, 0x1930, 0x4402, {0x8d, 0x77, 0xb2, 0xbe, 0xbb, 0xa3, 0x08, 0xa3}
+};
+constexpr GUID kGuidUsbSelectiveSuspend = {
+    0x48e6b7a6, 0x50f5, 0x4782, {0xa5, 0xd4, 0x53, 0xbb, 0x8f, 0x07, 0xe2, 0x26}
+};
+
+struct PowrProfApi {
+    HMODULE dll = nullptr;
+    using FnGetActive = DWORD (WINAPI*)(HKEY, GUID**);
+    using FnReadVal = DWORD (WINAPI*)(HKEY, const GUID*, const GUID*, const GUID*, LPDWORD);
+    using FnWriteVal = DWORD (WINAPI*)(HKEY, const GUID*, const GUID*, const GUID*, DWORD);
+    using FnSetActive = DWORD (WINAPI*)(HKEY, const GUID*);
+
+    FnGetActive PowerGetActiveScheme = nullptr;
+    FnReadVal PowerReadACValueIndex = nullptr;
+    FnReadVal PowerReadDCValueIndex = nullptr;
+    FnWriteVal PowerWriteACValueIndex = nullptr;
+    FnWriteVal PowerWriteDCValueIndex = nullptr;
+    FnSetActive PowerSetActiveScheme = nullptr;
+
+    ~PowrProfApi() {
+        if (dll) {
+            FreeLibrary(dll);
+            dll = nullptr;
+        }
+    }
+
+    bool load() {
+        dll = LoadLibraryW(L"powrprof.dll");
+        if (!dll) {
+            return false;
+        }
+        auto load_sym = [&](const char* name, auto& out) -> bool {
+            FARPROC p = GetProcAddress(dll, name);
+            if (!p) {
+                return false;
+            }
+            std::memcpy(&out, &p, sizeof(out));
+            return true;
+        };
+        if (!load_sym("PowerGetActiveScheme", PowerGetActiveScheme) ||
+            !load_sym("PowerReadACValueIndex", PowerReadACValueIndex) ||
+            !load_sym("PowerReadDCValueIndex", PowerReadDCValueIndex) ||
+            !load_sym("PowerWriteACValueIndex", PowerWriteACValueIndex) ||
+            !load_sym("PowerWriteDCValueIndex", PowerWriteDCValueIndex) ||
+            !load_sym("PowerSetActiveScheme", PowerSetActiveScheme)) {
+            FreeLibrary(dll);
+            dll = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
+bool run_hidden_command(std::wstring cmd, DWORD& exit_code) {
+    exit_code = 1;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    WaitForSingleObject(pi.hProcess, 15000);
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return exit_code == 0;
+}
+
+} // namespace
+
+UsbPowerHealth query_usb_selective_suspend() {
+    UsbPowerHealth out;
+    PowrProfApi api;
+    if (!api.load()) {
+        out.detail = "Unavailable (powrprof.dll load failed)";
+        return out;
+    }
+
+    GUID* active_scheme = nullptr;
+    if (api.PowerGetActiveScheme(nullptr, &active_scheme) != ERROR_SUCCESS || !active_scheme) {
+        out.detail = "Unavailable (PowerGetActiveScheme failed)";
+        return out;
+    }
+
+    DWORD ac_val = 0;
+    DWORD dc_val = 0;
+    const DWORD rc_ac = api.PowerReadACValueIndex(
+        nullptr, active_scheme, &kGuidSubUsb, &kGuidUsbSelectiveSuspend, &ac_val);
+    const DWORD rc_dc = api.PowerReadDCValueIndex(
+        nullptr, active_scheme, &kGuidSubUsb, &kGuidUsbSelectiveSuspend, &dc_val);
+    LocalFree(active_scheme);
+
+    if (rc_ac != ERROR_SUCCESS && rc_dc != ERROR_SUCCESS) {
+        out.detail = "Unavailable (power setting query error " + std::to_string(rc_ac) + ")";
+        return out;
+    }
+
+    out.queried = true;
+    out.ac_selective_suspend_enabled = (rc_ac == ERROR_SUCCESS && ac_val != 0);
+    out.dc_selective_suspend_enabled = (rc_dc == ERROR_SUCCESS && dc_val != 0);
+
+    if (!out.ac_selective_suspend_enabled && !out.dc_selective_suspend_enabled) {
+        out.detail = "Disabled (AC=Off, DC=Off)";
+    } else {
+        out.detail = std::string("ENABLED (AC=") +
+                     (out.ac_selective_suspend_enabled ? "On" : "Off") +
+                     ", DC=" +
+                     (out.dc_selective_suspend_enabled ? "On" : "Off") +
+                     ") [Recommended: Disable to reduce gaming USB audio pops]";
+    }
+    return out;
+}
+
+bool disable_usb_selective_suspend(std::string& detail_out, std::string& err) {
+    err.clear();
+    bool wrote_via_api = false;
+
+    PowrProfApi api;
+    if (api.load()) {
+        GUID* active_scheme = nullptr;
+        if (api.PowerGetActiveScheme(nullptr, &active_scheme) == ERROR_SUCCESS && active_scheme) {
+            const DWORD rc_ac = api.PowerWriteACValueIndex(
+                nullptr, active_scheme, &kGuidSubUsb, &kGuidUsbSelectiveSuspend, 0);
+            const DWORD rc_dc = api.PowerWriteDCValueIndex(
+                nullptr, active_scheme, &kGuidSubUsb, &kGuidUsbSelectiveSuspend, 0);
+            const DWORD rc_act = api.PowerSetActiveScheme(nullptr, active_scheme);
+            LocalFree(active_scheme);
+            wrote_via_api = (rc_ac == ERROR_SUCCESS && rc_dc == ERROR_SUCCESS && rc_act == ERROR_SUCCESS);
+            if (!wrote_via_api) {
+                err = "PowerWrite* failed (ac=" + std::to_string(rc_ac) +
+                      " dc=" + std::to_string(rc_dc) + " act=" + std::to_string(rc_act) + ")";
+            }
+        }
+    }
+
+    if (!wrote_via_api) {
+        DWORD ec1 = 1, ec2 = 1, ec3 = 1;
+        bool ok1 = run_hidden_command(
+            L"powercfg.exe /setacvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0",
+            ec1);
+        bool ok2 = run_hidden_command(
+            L"powercfg.exe /setdcvalueindex SCHEME_CURRENT 2a737441-1930-4402-8d77-b2bebba308a3 48e6b7a6-50f5-4782-a5d4-53bb8f07e226 0",
+            ec2);
+        bool ok3 = run_hidden_command(
+            L"powercfg.exe /setactive SCHEME_CURRENT",
+            ec3);
+        if (!ok1 || !ok2 || !ok3) {
+            if (err.empty()) {
+                err = "powercfg failed (ac=" + std::to_string(ec1) +
+                      ", dc=" + std::to_string(ec2) + ", active=" + std::to_string(ec3) + ")";
+            }
+        } else {
+            err.clear();
+        }
+    }
+
+    UsbPowerHealth verify = query_usb_selective_suspend();
+    detail_out = verify.detail;
+    if (verify.queried && !verify.ac_selective_suspend_enabled && !verify.dc_selective_suspend_enabled) {
+        err.clear();
+        return true;
+    }
+    if (err.empty()) {
+        err = "USB Selective Suspend still reports enabled: " + verify.detail;
+    }
     return false;
 }
 

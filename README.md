@@ -19,7 +19,7 @@ Windows Apps ─► VB-Audio Virtual Cable / Hi-Fi Cable ("CABLE Input" -> "CABL
              ─► Any UAC2 USB DAC (Async, Adaptive, or Sync)
 ```
 
-- **Riot Vanguard & Secure Boot Safe:** Uses WHQL-signed **`libusbK` (`v3.1.0.0`)** bound **strictly** to the DAC's UAC2 audio interface (`MI_xx` on composite DACs, or `Single` on non-composite DACs). Hardware buttons / HID interfaces (`MI_02`/`MI_03`) and the USB Composite Parent remain untouched on Microsoft inbox drivers.
+- **Riot Vanguard & Secure Boot Safe:** Uses WHQL-signed **`libusbK` (`v3.1.0.0`)** bound **strictly** to the DAC's UAC2 audio interface (`MI_xx` on composite DACs, or `Single` on non-composite DACs) with Windows 11 EcoQoS / background timer-throttling opt-out and 1 ms system timer resolution during playback. Hardware buttons / HID interfaces (`MI_02`/`MI_03`) and the USB Composite Parent remain untouched on Microsoft inbox drivers.
 - **Zero-Dropout Adaptive Buffer:** Keeps the USB xHCI URB queue fixed at `24 ms / 4 ms` so hardware USB transfers never restart, while dynamically stepping only the software ring target (`16 -> 24 -> 32 -> 48 ms`) on underruns and stepping back down after every **5 clean minutes**.
 - **Works Across Multiple DACs:** Plug in any UAC2 DAC—check multiple DACs in the Configurator so the Tray auto-connects to whichever DAC is plugged in, or switch DACs directly from the Tray menu.
 
@@ -28,9 +28,9 @@ Windows Apps ─► VB-Audio Virtual Cable / Hi-Fi Cable ("CABLE Input" -> "CABL
 ## 3-Step Quickstart (Windows Installer / Portable Release)
 
 ### 1. Install or Extract
-- **Windows Setup EXE (Recommended for most users):** Download `AntiPopDac-v1.1.2-win64-Setup.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `C:\Program Files\Window Anti-Pop Adaptive DAC` with bundled `wdi-simple.exe`, Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
-- **Windows Installer MSI:** Download `AntiPopDac-v1.1.2-win64.msi` for native Windows Installer / silent enterprise deployment (`msiexec /i AntiPopDac-v1.1.2-win64.msi /passive`).
-- **Portable ZIP / From Source:** Extract `AntiPopDac-v1.1.2-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
+- **Windows Setup EXE (Recommended for most users):** Download `AntiPopDac-v1.1.3-win64-Setup.exe` from [GitHub Releases](https://github.com/Biribiribzzt/Window-Anti-Pop-Adaptive-DAC-Driver/releases) and run it (installs to `C:\Program Files\Window Anti-Pop Adaptive DAC` with bundled `wdi-simple.exe`, Start Menu shortcuts, optional auto-start, and Apps & Features uninstaller).
+- **Windows Installer MSI:** Download `AntiPopDac-v1.1.3-win64.msi` for native Windows Installer / silent enterprise deployment (`msiexec /i AntiPopDac-v1.1.3-win64.msi /passive`).
+- **Portable ZIP / From Source:** Extract `AntiPopDac-v1.1.3-win64-portable.zip` (or build from source below) and run **`antipop_dac_configurator.exe`**.
 
 ### 2. Configure Your DAC & Virtual Cable in the Configurator
 Launch **Anti-Pop DAC Configurator** (`antipop_dac_configurator.exe`):
@@ -40,7 +40,7 @@ Launch **Anti-Pop DAC Configurator** (`antipop_dac_configurator.exe`):
    - Click **`Bind libusbK (Selected)`** (with UAC prompt) to bind WHQL `libusbK` specifically to that DAC's audio interface (`MI_xx`).
    - *(If `wdi-simple.exe` isn't bundled in a local source build, the Configurator automatically offers to download & open Zadig with your DAC's exact `VID:PID` and `MI_xx`.)*
 2. **Check the Virtual Audio Cable Health Panel:**
-   - Because VB-Audio's license prohibits redistributing VB-Cable binaries inside third-party packages, use the built-in buttons to click **`Download VB-Cable...`** (or Hi-Fi Cable), select your downloaded `.zip`/`.exe` with **`Run Downloaded Installer...`**, or open **`Open Sound Settings (mmsys.cpl)`**.
+   - Because VB-Audio's license prohibits redistributing VB-Cable binaries inside third-party packages, use the built-in buttons to click **`Download VB-Cable...`** (or Hi-Fi Cable), select your downloaded `.zip`/`.exe` with **`Run Downloaded Installer...`**, open **`Sound Settings`**, or click **`Disable USB Suspend`** (turns off hidden Windows USB Selective Suspend AC/DC policies that cause gaming USB dropouts).
    - Make sure both Playback (`CABLE Input`) and Recording (`CABLE Output`) are **Enabled**, set **`CABLE Input`** as your **Windows Default Playback Device**, and verify both sides share the **same sample rate** (e.g., `48000 Hz` or `96000 Hz`). For `192/384 kHz` with **Hi-Fi Cable**, set its Control Panel `Options -> Max Latency` to **`16384+` samples** (followed by a Windows reboot) so the virtual cable FIFO exceeds `30 ms`.
 
 ### 3. Save & Launch Tray
@@ -80,7 +80,8 @@ You can revert any DAC back to Microsoft's built-in USB Audio 2.0 driver at any 
 | Command | Description |
 | --- | --- |
 | `antipop_dac_cli.exe --list-dacs` | Auto-discover all connected UAC2 DACs (`VID:PID`, `MI_xx`, driver, sync type). |
-| `antipop_dac_cli.exe --inspect` | Inspect USB UAC2 descriptors (works even on stock `usbaudio2.sys`), VB-Cable health, and WASAPI endpoints. |
+| `antipop_dac_cli.exe --inspect` | Inspect USB UAC2 descriptors (works even on stock `usbaudio2.sys`), VB-Cable health, USB Selective Suspend state, and WASAPI endpoints. |
+| `antipop_dac_cli.exe --disable-usb-suspend` | Disable hidden Windows USB Selective Suspend (AC + DC) on the active power plan without navigating Control Panel. |
 | `antipop_dac_cli.exe --test-tone --rate 48000` | Stream a phase-continuous 440 Hz stereo sine wave directly over `libusbK`/`WinUSB`. |
 | `antipop_dac_cli.exe --run --adaptive` | Run console bridge from `"CABLE Output"` to the auto-selected (or `--vid`/`--pid`/`--mi`) DAC with adaptive ring buffering. |
 

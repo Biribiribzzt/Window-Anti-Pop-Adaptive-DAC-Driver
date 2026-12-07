@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -147,14 +148,16 @@ void print_usage(const char* prog) {
         << "  " << prog << " --help\n"
         << "  " << prog << " --list-dacs\n"
         << "  " << prog << " --inspect [--vid XXXX --pid YYYY]\n"
+        << "  " << prog << " --disable-usb-suspend\n"
         << "  " << prog << " --test-tone [--vid XXXX --pid YYYY] [--mi -1] [--rate 48000] [--buffer-ms 16] [--urb-ms 2] [--freq 440] [--gain-db -12]\n"
         << "  " << prog << " --run [--input \"CABLE Output\"] [--vid XXXX --pid YYYY] [--mi -1] [--rate 48000] [--buffer-ms 16] [--urb-ms 2] [--volume-db 0] [--adaptive] [--no-volume-sync]\n\n"
         << "Modes:\n"
-        << "  --help            Show this usage text.\n"
-        << "  --list-dacs       Auto-discover all connected UAC2 USB DACs, their interface & current driver.\n"
-        << "  --inspect         Inspect USB UAC2 descriptors, WASAPI endpoints, and VB-Cable health.\n"
-        << "  --test-tone       Stream a phase-continuous stereo sine wave directly over libusbK/WinUSB.\n"
-        << "  --run             Capture from WASAPI (e.g. VB-Cable) and stream via PI drift-resampler.\n\n"
+        << "  --help                 Show this usage text.\n"
+        << "  --list-dacs            Auto-discover all connected UAC2 USB DACs, their interface & current driver.\n"
+        << "  --inspect              Inspect USB UAC2 descriptors, WASAPI endpoints, VB-Cable & USB power health.\n"
+        << "  --disable-usb-suspend  Disable Windows USB Selective Suspend (AC + DC) on the active power plan.\n"
+        << "  --test-tone            Stream a phase-continuous stereo sine wave directly over libusbK/WinUSB.\n"
+        << "  --run                  Capture from WASAPI (e.g. VB-Cable) and stream via PI drift-resampler.\n\n"
         << "Options:\n"
         << "  --vid <hex>       USB Vendor ID (default: auto-pick first bound UAC2 DAC if omitted).\n"
         << "  --pid <hex>       USB Product ID (default: auto-pick first bound UAC2 DAC if omitted).\n"
@@ -175,8 +178,75 @@ enum class RunMode {
     Help,
     ListDacs,
     Inspect,
+    DisableUsbSuspend,
     TestTone,
     Run
+};
+
+void disable_process_power_throttling() {
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (!k32) {
+        return;
+    }
+    struct ProcessPowerThrottlingStateLocal {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    };
+    using FnSetProcessInformation = BOOL (WINAPI*)(HANDLE, int, PVOID, ULONG);
+    FnSetProcessInformation fn = nullptr;
+    FARPROC sym = GetProcAddress(k32, "SetProcessInformation");
+    if (!sym) {
+        return;
+    }
+    std::memcpy(&fn, &sym, sizeof(fn));
+
+    ProcessPowerThrottlingStateLocal state{1u, 0x1u | 0x4u, 0u};
+    if (!fn(GetCurrentProcess(), 4, &state, sizeof(state))) {
+        state.ControlMask = 0x1u;
+        fn(GetCurrentProcess(), 4, &state, sizeof(state));
+    }
+}
+
+class TimerResolutionGuard {
+public:
+    explicit TimerResolutionGuard(UINT period_ms = 1) {
+        winmm_ = LoadLibraryW(L"winmm.dll");
+        if (!winmm_) {
+            return;
+        }
+        using FnTimePeriod = UINT (WINAPI*)(UINT);
+        FnTimePeriod begin_fn = nullptr;
+        FARPROC s1 = GetProcAddress(winmm_, "timeBeginPeriod");
+        FARPROC s2 = GetProcAddress(winmm_, "timeEndPeriod");
+        if (s1 && s2) {
+            std::memcpy(&begin_fn, &s1, sizeof(begin_fn));
+            std::memcpy(&end_fn_, &s2, sizeof(end_fn_));
+            if (begin_fn(period_ms) == 0) {
+                period_ms_ = period_ms;
+                active_ = true;
+            }
+        }
+    }
+
+    ~TimerResolutionGuard() {
+        if (active_ && end_fn_) {
+            end_fn_(period_ms_);
+        }
+        if (winmm_) {
+            FreeLibrary(winmm_);
+            winmm_ = nullptr;
+        }
+    }
+
+    TimerResolutionGuard(const TimerResolutionGuard&) = delete;
+    TimerResolutionGuard& operator=(const TimerResolutionGuard&) = delete;
+
+private:
+    HMODULE winmm_ = nullptr;
+    UINT (WINAPI* end_fn_)(UINT) = nullptr;
+    UINT period_ms_ = 0;
+    bool active_ = false;
 };
 
 struct CliOptions {
@@ -232,6 +302,8 @@ bool parse_cli(int argc, char** argv, CliOptions& opts, std::string& err) {
             if (!set_mode(RunMode::ListDacs)) return false;
         } else if (arg == "--inspect") {
             if (!set_mode(RunMode::Inspect)) return false;
+        } else if (arg == "--disable-usb-suspend") {
+            if (!set_mode(RunMode::DisableUsbSuspend)) return false;
         } else if (arg == "--test-tone") {
             if (!set_mode(RunMode::TestTone)) return false;
         } else if (arg == "--run") {
@@ -435,6 +507,10 @@ int run_inspect(const CliOptions& opts) {
         std::cout << "  [Action] " << w << "\n";
     }
 
+    std::cout << "\n=== USB Power Management ===\n";
+    auto usb_pwr = echoa::query_usb_selective_suspend();
+    std::cout << "USB Selective Suspend: " << usb_pwr.detail << "\n";
+
     std::cout << "\n=== WASAPI Audio Endpoints ===\n";
     auto devices = echoa::WasapiCapture::list_devices();
     if (devices.empty()) {
@@ -457,7 +533,24 @@ int run_inspect(const CliOptions& opts) {
     return 0;
 }
 
+int run_disable_usb_suspend() {
+    std::string detail;
+    std::string err;
+    if (echoa::disable_usb_selective_suspend(detail, err)) {
+        std::cout << "[OK] USB Selective Suspend: " << detail << "\n";
+        return 0;
+    }
+    std::cerr << "[error] Failed to disable USB Selective Suspend: " << err << "\n";
+    if (!detail.empty()) {
+        std::cerr << "  Current status: " << detail << "\n";
+    }
+    return 1;
+}
+
 int run_test_tone(CliOptions opts) {
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    disable_process_power_throttling();
+    TimerResolutionGuard timer_guard(1);
     resolve_target_dac_if_auto(opts);
 
     echoa::IsoStreamConfig cfg;
@@ -542,6 +635,9 @@ int run_test_tone(CliOptions opts) {
 }
 
 int run_bridge(CliOptions opts) {
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    disable_process_power_throttling();
+    TimerResolutionGuard timer_guard(1);
     resolve_target_dac_if_auto(opts);
 
     echoa::AdaptiveBufferController adaptive_ctrl;
@@ -748,6 +844,8 @@ int main(int argc, char** argv) {
             return run_list_dacs();
         case RunMode::Inspect:
             return run_inspect(opts);
+        case RunMode::DisableUsbSuspend:
+            return run_disable_usb_suspend();
         case RunMode::TestTone:
             return run_test_tone(opts);
         case RunMode::Run:

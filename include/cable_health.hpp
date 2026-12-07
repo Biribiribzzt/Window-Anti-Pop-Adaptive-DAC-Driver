@@ -45,4 +45,17 @@ CableHealthReport inspect_virtual_cables();
 /// Launches a user-downloaded .exe or .zip VB-Audio Cable installer elevated via UAC.
 bool launch_downloaded_cable_installer(const std::wstring& file_path, std::string& err);
 
+struct UsbPowerHealth {
+    bool queried = false;
+    bool ac_selective_suspend_enabled = false;
+    bool dc_selective_suspend_enabled = false;
+    std::string detail;
+};
+
+/// Queries Windows USB Selective Suspend AC/DC state for the active power scheme.
+UsbPowerHealth query_usb_selective_suspend();
+
+/// Disables Windows USB Selective Suspend (AC + DC) on the active power scheme and applies it.
+bool disable_usb_selective_suspend(std::string& detail_out, std::string& err);
+
 } // namespace echoa

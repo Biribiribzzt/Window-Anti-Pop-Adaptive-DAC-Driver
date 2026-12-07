@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$Version = "1.1.2",
+    [string]$Version = "1.1.3",
     [switch]$SkipBuild,
     [switch]$SkipTests,
     [switch]$RequireAllInstallers
@@ -13,7 +13,7 @@ $buildDir = Join-Path $repoRoot "build"
 $distDir = Join-Path $repoRoot "dist"
 $verNorm = ($Version -replace '^v', '').Trim()
 if (-not $verNorm) {
-    $verNorm = "1.1.2"
+    $verNorm = "1.1.3"
 }
 
 Push-Location $repoRoot

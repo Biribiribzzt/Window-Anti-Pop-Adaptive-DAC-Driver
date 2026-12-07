@@ -26,6 +26,7 @@ struct IsoStats {
     uint64_t urbs_completed = 0;
     uint64_t iso_errors = 0;
     uint64_t underruns = 0;
+    uint64_t pipe_resyncs = 0;
     double max_completion_ms = 0.0;
     double feedback_hz = 0.0;
     uint32_t last_urb_status = 0;
